@@ -1,35 +1,245 @@
-# 多用户共享安装用户指南
+# 多用户共享安装：新用户快速上手
 
-本流水线安装在只读共享目录 `/opt/desmond_md_pipeline`：所有用户运行同一份
-代码，各自使用独立 `SCH_WORK_ROOT`。默认值是运行 `init_user.sh` 时的当前
-目录（记录在该目录的 `.desmond_work_root` 中）；该目录不可写时回退
-`$HOME/desmond_md_work`。`projects/`、`results/`、`systems/`、`.gpu_locks/`
-都在自己目录下。`/opt/schrodinger2021-2` 及其 license 共享；每个用户用自己的
-账号提交 PBS 作业，GPU 由 PBS 分配。
+流水线安装在只读共享目录 `/opt/desmond_md_pipeline`。本页只面向**新用户**，
+只列必须执行的命令；参数、输出结构、FAQ 见 **[TUTORIAL.md](TUTORIAL.md)**，
+部署/升级见 **[README.md](README.md)**。共享规则见 TUTORIAL §14。
 
-详细参数和结果解读见 **[TUTORIAL.md](TUTORIAL.md)**；部署、升级、排错见
-**[README.md](README.md)**。
+- `SCHRODINGER` 默认是 `/opt/schrodinger2021-2`；只有安装在别处时才需要
+  `export SCHRODINGER=...`。
+- 以下 `desmond-*` 命令假设当前 shell 已 `source ~/.bashrc`；非交互环境
+  （ssh、cron、作业脚本）请用 `/opt/desmond_md_pipeline/bin/desmond-*`。
 
 ---
 
-## 1. 首次使用
+## 1. 三件事不要混淆
+
+| 你要做的事 | 什么时候用 | 在目标目录执行的命令 | 修改 `~/.bashrc`？ |
+|---|---|---|---|
+| **首次初始化** | 第一次使用，建默认工作区 | `/opt/desmond_md_pipeline/scripts/init_user.sh` | 是；替换指向别处的旧默认需 `--force` |
+| **新建工作区** | 已有默认 root，再加一个独立 root | `/opt/desmond_md_pipeline/scripts/init_user.sh --no-bashrc` | 否，也无需 `--force` |
+| **切换工作区** | 进入已有 root 跑任务 | `cd /path/to/root`（或 `desmond-use /path/to/root`） | 否，**不要 init** |
+
+> 已有用户（旧版 `export SCH_WORK_ROOT`）：一次性迁移见 **TUTORIAL §2.1**，
+> 本页不重复。
+
+---
+
+## 2. 首次初始化（只做一次）
 
 ```bash
-# 在你想放 projects/ 的目录运行（默认工作区就是当前目录）
-cd /home/user1/Documents/PSMA_PDC/PDC/test
+mkdir -p /path/to/my_work
+cd /path/to/my_work
 /opt/desmond_md_pipeline/scripts/init_user.sh
+unset SCH_WORK_ROOT && source ~/.bashrc
+/opt/desmond_md_pipeline/scripts/check_env.sh
 ```
 
-init 会创建工作区结构、写入 `.desmond_work_root`，并在 `~/.bashrc` 托管块中
-`export SCH_WORK_ROOT` 并配置 `desmond-init`、`desmond-check`、`desmond-smoke`、
-`desmond-submit`、`desmond-batch`、`desmond-status`、`desmond-results`、
-`desmond-systems`。
-当前 shell 执行 `source ~/.bashrc`；如果已有旧值，用
-`unset SCH_WORK_ROOT && source ~/.bashrc`。别名只在交互 shell 有效。
+- 当前 shell 没有 `SCH_WORK_ROOT` 时，直接 `source ~/.bashrc` 即可；
+  `unset` 只用于已有旧值的情况。
+- 不想修改 shell 配置：加 `--no-bashrc`，之后用
+  `/opt/desmond_md_pipeline/bin/desmond-*` 绝对路径；此模式没有
+  `desmond-use` 函数。
 
-init 默认直接更新 `~/.bashrc` 托管块，不生成 `.desmond.bak.*` 备份文件；
-不需要改 shell 配置时加 `--no-bashrc`，init 会把 export 和 alias 打印出来
-供手工粘贴。
+---
+
+## 3. 新建工作区（可选，可多次）
+
+```bash
+# 只建 marker/目录，不改 ~/.bashrc，不需要 --force
+mkdir -p /path/to/new_work
+cd /path/to/new_work
+/opt/desmond_md_pipeline/scripts/init_user.sh --no-bashrc
+
+# 若目录里已有数据，避免自动扫描/生成 systems/*.conf
+/opt/desmond_md_pipeline/scripts/init_user.sh --no-bashrc --no-systems
+```
+
+- 新 root 由 `.desmond_work_root` marker 自动选中，不需要改变全局默认。
+- 不要省掉 `--no-bashrc`：普通 init 在旧默认指向别处时会要求 `--force`，并把
+  `~/.bashrc` 的全局默认改成新目录；`--no-bashrc` 不需要 `--force`，但 `/tmp`、
+  源码树等不安全位置检查仍保留。
+
+---
+
+## 4. 切换工作区（不要 init）
+
+> 切换前确认当前 shell 没有显式 `SCH_WORK_ROOT`（`echo "$SCH_WORK_ROOT"` 为空）。
+> 如果之前用过 `desmond-use` 或手动 `export`，先执行 `unset SCH_WORK_ROOT`；
+> 否则环境变量会压过 marker，`cd` 不会切换。
+
+```bash
+# 目录：已有工作区；作用域：当前目录
+cd /path/to/old_work
+desmond-root        # 确认实际生效的 root
+desmond-status
+
+# 当前 shell 固定一个 root；作用域：当前 shell
+desmond-use /path/to/old_work
+unset SCH_WORK_ROOT        # 恢复按目录自动选择
+
+# 单条命令覆盖；作用域：仅这一条命令
+SCH_WORK_ROOT=/path/to/old_work desmond-status
+```
+
+- `--no-bashrc` 用户没有 `desmond-*` 别名和 `desmond-use`，请改用
+  `export SCH_WORK_ROOT=/path/to/old_work`，或直接运行
+  `/opt/desmond_md_pipeline/bin/desmond-*`。
+- `desmond-results <绝对项目路径>` 仍把汇总写到当前
+  `$SCH_WORK_ROOT/results`；跨工作区收结果时请同时指定 `SCH_WORK_ROOT`。
+- 切换工作区**不需要、也不要**运行 `init_user.sh`；旧项目留在原 root，不会移动。
+
+### 4.1 辅助命令：`desmond-root` 与 `desmond-use`
+
+```bash
+# 查看当前目录/环境下实际生效的工作区（只读）
+desmond-root
+
+# 在当前 shell 钉住一个工作区，不改变当前目录
+desmond-use /path/to/old_work
+desmond-root                 # 确认已切换
+desmond-status
+
+# 无参数：从当前目录向上找最近的 .desmond_work_root
+cd /path/to/root/projects/my_sys
+desmond-use
+
+# 恢复按目录自动切换
+unset SCH_WORK_ROOT
+```
+
+- `desmond-root`：打印 `config.sh` 解析出的 `SCH_WORK_ROOT`，不修改任何东西。
+- `desmond-use [DIR]`：只影响当前 shell；显式 `DIR` 钉住 DIR 本身，无参数时向上找
+  marker。它只选择已存在的工作区，**不会创建工作区**；新建用
+  `init_user.sh --no-bashrc`。
+- 只有 managed block 用户有 `desmond-use`；`--no-bashrc` 用户改用
+  `export SCH_WORK_ROOT=/path` 或 `/opt/desmond_md_pipeline/bin/desmond-*`。
+- 钉住后 `cd` 不再自动切换；`unset SCH_WORK_ROOT` 恢复。
+
+---
+
+## 5. 配置体系
+
+```bash
+# 目录：目标工作区；作用域：永久（写 systems/*.conf）
+cd /path/to/your_work_root
+desmond-systems --dry-run
+desmond-systems --ligand-chain B --overwrite
+
+# 或手工复制模板
+cp /opt/desmond_md_pipeline/systems/example.conf.example \
+   systems/my_sys.conf
+vi systems/my_sys.conf
+```
+
+> 交互 shell 里 `SCH_WORK_ROOT` 默认是空的（新 block 不再导出它）；
+> 请先 `cd` 到工作区再用相对路径，或用 `desmond-root` 查询实际路径。
+
+最小配置块：
+
+```bash
+SYSTEM_NAME="my_sys"
+INPUT_STRUCTURE="/absolute/path/to/complex.pdb"
+# 已制备结构（仅 MAE/.maegz）：改用 PREPARED_STRUCTURE 跳过 PrepWizard；
+# 只设一个，两者都写时 PREPARED_STRUCTURE 优先（只清空冻结配置，不改本文件）。
+# PREPARED_STRUCTURE="/absolute/path/to/prepared.mae"
+RECEPTOR_ASL="chain A"
+LIGAND_ASL="chain B"
+MD_TIME_NS=300                 # 总 MD 时长（ns），默认 300
+```
+
+常用调整：
+
+| 需求 | 写法 | 说明 |
+|---|---|---|
+| 调整 MD 总时长 | `MD_TIME_NS=100` | 单位 ns，默认 300；已有完成结果时改此值会改变签名，需在工作区目录重新提交：`desmond-submit systems/my_sys.conf --force md`（见 §6.1、TUTORIAL §4.6） |
+| 跳过 PrepWizard | `PREPARED_STRUCTURE="/abs/prepared.maegz"` | 仅 MAE/maegz；不要同时写 `INPUT_STRUCTURE`（两者都写时前者优先） |
+
+细节链接：TUTORIAL §3.1（输入格式）、§4.4（科学参数）、§4.6（签名）、
+§13 Q3/Q4。
+
+---
+
+## 6. 检查、提交、监控、结果
+
+```bash
+# 目录：任意；作用域：只读 / PBS 作业
+desmond-check
+desmond-smoke
+
+# 目录：目标工作区（登录节点）；作用域：写项目目录（dry-run 也会写）
+cd /path/to/your_work_root
+desmond-submit systems/my_sys.conf --dry-run
+
+# 正式提交：prep -> min -> md -> analysis / mmgbsa
+desmond-submit systems/my_sys.conf
+
+# 监控与汇总
+desmond-status my_sys
+desmond-status --all
+desmond-results
+```
+
+提交必须在**登录节点**执行；脚本检测到 `PBS_JOBID` 会拒绝。
+
+### 6.1 重复跑 MD（不覆盖原结果）
+
+两种做法，按是否需要“两个独立项目”选择。
+
+**A. 新建项目（推荐，原项目完全不动）**
+
+```bash
+# 目录：工作区根目录；作用域：永久（新增 systems/*.conf + projects/<新名>/）
+cd /path/to/your_work_root
+cp systems/my_sys.conf systems/my_sys_rerun1.conf
+vi systems/my_sys_rerun1.conf
+```
+
+至少改：
+
+```bash
+SYSTEM_NAME="my_sys_rerun1"
+# 二选一：
+INPUT_STRUCTURE="/abs/path/to/complex.mae"
+# PREPARED_STRUCTURE="/abs/path/to/prepwizard-out.maegz"   # 跳过 PrepWizard
+# MD_TIME_NS=300
+# MD_SEED=<原值>       # 想复现原种子时填原值；留空则生成新种子
+```
+
+```bash
+# 目录：工作区根目录；作用域：写新项目目录
+desmond-submit systems/my_sys_rerun1.conf --dry-run
+desmond-submit systems/my_sys_rerun1.conf
+desmond-status my_sys_rerun1
+```
+
+`PREPARED_STRUCTURE` 只跳过 PrepWizard；setup/min/MD 仍会运行。新项目写到
+`projects/my_sys_rerun1/`，原 `projects/my_sys/` 不受影响。
+
+**B. 原项目内重跑（旧结果归档，不删除）**
+
+```bash
+# 目录：工作区根目录；作用域：写原项目目录
+desmond-submit systems/my_sys.conf --force md
+```
+
+`--force md` 重跑 md + analysis + mmgbsa；旧目录被重命名为
+`...bak.<timestamp>`（`archive_path()` 只 mv，不删除），prep/setup/min 不受影响。
+项目里的“当前 MD 结果”会变成新的一次，旧结果仍在 `.bak.<timestamp>` 下。
+详见 TUTORIAL §7.2。
+
+| 需求 | 用哪个 |
+|---|---|
+| 两次 MD 都作为独立项目长期保留 | A |
+| 只重跑一次，旧结果归档即可 | B |
+| 跳过 PrepWizard 但接受重跑 setup/min | A + `PREPARED_STRUCTURE` |
+| 保留原 setup/min，只重跑 MD | B |
+| 只重跑 analysis / MM-GBSA | `--force analysis` / `--force mmgbsa` |
+
+不要用 `--force all`，除非确实要连 prep/setup/min 一起重跑。
+
+---
+
+## 7. 快捷命令
 
 | 快捷命令 | 等价脚本 |
 |---|---|
@@ -41,233 +251,12 @@ init 默认直接更新 `~/.bashrc` 托管块，不生成 `.desmond.bak.*` 备�
 | `desmond-status` | `scripts/status.sh` |
 | `desmond-results` | `scripts/collect_results.sh` |
 | `desmond-systems` | `scripts/generate_systems.sh` |
+| `desmond-root` | `bin/desmond-root`（打印实际生效的 root） |
 
-自定义位置：
+`desmond-use` 是 managed `~/.bashrc` 里的 shell 函数（不是脚本），用法见 §4.1。
 
-```bash
-/opt/desmond_md_pipeline/scripts/init_user.sh --work-root /path/to/my_work
-# 或
-SCH_WORK_ROOT=/path/to/my_work /opt/desmond_md_pipeline/scripts/init_user.sh
-```
-
-`SCH_WORK_ROOT` 判定规则（从高到低）：
-
-1. 显式设置的 `SCH_WORK_ROOT` 或 `PIPELINE_WORK_ROOT`；
-2. 从当前目录向上查找最近的 `.desmond_work_root` 标记；
-3. 否则 `$HOME/desmond_md_work`。
-
-因此从 `projects/<name>/`、`systems/` 等子目录运行命令也会解析到同一工作区。
-
-注意：
-
-- init 的默认值是运行命令时的当前目录；只有该目录不可写（或路径含空格、
-  引号、`$`、反引号、反斜杠）时才回退 `$HOME/desmond_md_work`。
-- 在源码树、`$HOME`、`/`、`/tmp` 或已有工作区的子目录里 init，默认会被拒绝；
-  确认无误时加 `--force`。
-- 重新 init 到不同目录时，`~/.bashrc` 托管块会被替换；旧项目不移动。改变
-  已有托管块指向的 root 需要 `--force`。
-- `SCH_WORK_ROOT` 必须在登录节点和计算节点都可访问；不要以 `root` 身份运行
-  普通用户作业。
-
-从旧版本升级：在旧工作区里重新运行一次 `init_user.sh` 补上
-`.desmond_work_root`；也可以继续显式 `export SCH_WORK_ROOT=<旧路径>`。
-`WORK_ROOT` 已更名为 `SCH_WORK_ROOT`；`PIPELINE_WORK_ROOT` 仍作为兼容别名；
-旧项目 `project.resolved.conf` 里的 `WORK_ROOT` 会在阶段运行时自动迁移。
-旧 `.done` 没有 `RUN_ID` 也能被 `status.sh` 正确识别（回退比较 `JOBID`），
-不需要手工修改。
+非交互环境用同一组命令的 `/opt/desmond_md_pipeline/bin/` 版本。
 
 ---
 
-## 2. 配置自己的体系
-
-如果复合物结构（`*.pdb` / `*.mae` / `*.maegz`）就放在运行 init 的目录里，
-init 会自动为每个复合物生成 `systems/<文件名>.conf`。也可以手动补生成：
-
-```bash
-cd /home/user1/Documents/PSMA_PDC/PDC
-desmond-systems --dry-run       # 先看计划
-desmond-systems                 # 生成；默认跳过已存在且相同的配置
-desmond-systems --ligand-chain B --overwrite
-```
-
-默认会把配体识别为“非聚合物 HET 基团所在的链”；所有复合物必须在同一链上，
-否则会报错并要求先统一。更多命名模板、清单文件、`--ligand-resname` /
-`--ligand-asl` 等用法见 `TUTORIAL.md` 4.7。
-
-也可以手工复制模板：
-
-```bash
-cp /opt/desmond_md_pipeline/systems/example.conf.example \
-   "$SCH_WORK_ROOT/systems/my_sys.conf"
-vi "$SCH_WORK_ROOT/systems/my_sys.conf"
-```
-
-最少填写：
-
-```bash
-SYSTEM_NAME="my_sys"
-INPUT_STRUCTURE="/absolute/path/to/complex.pdb"
-RECEPTOR_ASL="chain A"
-LIGAND_ASL="chain B"
-```
-
-输入格式：
-
-| 变量 | 接受的格式 | 行为 |
-|---|---|---|
-| `INPUT_STRUCTURE` | PDB、MAE、`.maegz` | 先运行 PrepWizard，再建系 |
-| `PREPARED_STRUCTURE` | MAE、`.maegz` | 跳过 PrepWizard，直接建系 |
-
-- 两者只设置一个；若都设置，**`PREPARED_STRUCTURE` 优先**，冻结配置会清空
-  `INPUT_STRUCTURE`。相对路径按 `.conf` 所在目录解析。
-- 可选 `PROJECT_DIR`（默认 `$SCH_WORK_ROOT/projects/<SYSTEM_NAME>`）；路径会写入
-  PBS 脚本，必须纯 ASCII、无空格/引号。
-
----
-
-## 3. 检查结构和 ASL
-
-```bash
-export SCHRODINGER=/opt/schrodinger2021-2
-
-$SCHRODINGER/run python3 \
-  /opt/desmond_md_pipeline/scripts/inspect_structure.py \
-  --structure /absolute/path/to/complex.pdb \
-  --receptor-asl "chain A" \
-  --ligand-asl "chain B" \
-  --align-asl "chain A and backbone and not (atom.ele H)" \
-  --check
-```
-
-输出会列出每条链的原子/残基数、HET 基团、水、离子和各 ASL 的原子数。任何
-ASL 选中 0 个原子时 `--check` 会非零退出。配体通常用独立链（`chain B`）或
-残基名（`res.ptype LIG`）。
-
----
-
-## 4. 检查、提交、监控
-
-```bash
-# 环境检查（登录节点；无 FAIL 即可）
-/opt/desmond_md_pipeline/scripts/check_env.sh
-
-# GPU/license/写权限冒烟（PBS 作业，约 10 分钟）
-/opt/desmond_md_pipeline/scripts/submit_smoke.sh
-
-# 先看计划和渲染出的 PBS；dry-run 也会写项目目录和冻结配置
-/opt/desmond_md_pipeline/scripts/submit_system.sh \
-  "$SCH_WORK_ROOT/systems/my_sys.conf" --dry-run
-
-# 正式提交：prep(CPU) -> min(1 GPU) -> md(1 GPU) -> analysis / mmgbsa(CPU)
-/opt/desmond_md_pipeline/scripts/submit_system.sh \
-  "$SCH_WORK_ROOT/systems/my_sys.conf"
-
-# 监控与汇总
-/opt/desmond_md_pipeline/scripts/status.sh my_sys
-/opt/desmond_md_pipeline/scripts/collect_results.sh
-```
-
-`status.sh` 显示当前阶段、elapsed/ETA 和当前 run 的 WARN/FATAL，不再打印完整
-队列和节点/GPU 表；需要时手动运行 `qstat -u "$USER"`。
-
-示例（MD 运行中）：
-
-```
-Project : my_sys
-Run     : 20261116_152012_46171 (submitted 2026-11-16 15:20)
-Step    : md (4/6) -- running (PBS 995), elapsed 2h 14m
-Progress: 432.0 / 300000.0 ps (0.1%), avg rate 250.1 ns/day (avg10)
-Log     : /home/sch/tmp/user1/desmond_md_job_my_sys/desmond_md_job_my_sys.log
-ETA     : ~1d 04h; PBS walltime left 3d 21h
-Warnings: 1 in this run
-  [WARN] ...
-Errors  : none
-```
-
-- `Warnings`/`Errors` 只统计本次提交（`SUBMITTED_AT`）之后的记录；旧运行的
-  警告需要手动 `grep '^\[WARN\]' logs/pipeline.log`。
-- MD 运行中会先查项目目录，再查共享 scratch
-  （`SCH_SCRATCH_DIR`，默认 `/home/sch/tmp/$USER`，以及旧的 `$HOME/tmp/$USER`）
-  里的引擎日志；找到后显示 `Log`
-  路径和 ETA。日志尚未出现时显示 `unknown (engine log not found yet)`，
-  只给 PBS walltime 余量。
-- 失败阶段会显示 `FAILED`、`Blocked : ...` 以及 PBS/阶段日志尾部。
-- 无参数时扫描 `$SCH_WORK_ROOT/projects/` 下所有项目；参数也可以是项目目录
-  绝对路径。
-- 无参数扫描时，已完成项目只完整显示一次；之后只保留一行
-  `N completed project(s) already reported` 汇总。`--all` 或显式指定项目
-  可重新查看完整状态；重新提交（新 `RUN_ID`）后会再次提醒一次。
-
-提交必须在**登录节点**执行；脚本检测到 `PBS_JOBID` 会拒绝。smoke 输出在
-`$SCH_WORK_ROOT/projects/_smoke/`。
-
----
-
-## 5. 输出位置
-
-| 内容 | 路径 |
-|---|---|
-| 项目输出 | `$SCH_WORK_ROOT/projects/<SYSTEM_NAME>/` |
-| PBS 标准输出 | `$SCH_WORK_ROOT/projects/<SYSTEM_NAME>/logs/pbs/` |
-| 阶段详细日志 | `$SCH_WORK_ROOT/projects/<SYSTEM_NAME>/logs/` |
-| 单体系结果 | `$SCH_WORK_ROOT/projects/<SYSTEM_NAME>/results/` |
-| 跨体系汇总 | `$SCH_WORK_ROOT/results/` |
-
-`collect_results.sh` 只汇总当前用户 `SCH_WORK_ROOT` 下的项目。
-
----
-
-## 6. 共享使用规则
-
-- `/opt/desmond_md_pipeline` 由管理员维护，普通用户只读；不要尝试写入。
-- `SCH_WORK_ROOT` 属于当前用户；不要与其他人共享同一个 `SCH_WORK_ROOT`。
-- 不要把 license、密钥或未公开结构放进共享代码目录。
-- 每个用户用自己的账号提交 PBS 作业；每个 min/MD 只申请 1 张 GPU。
-
----
-
-## 7. 常见问题
-
-**Q：运行时报 “Permission denied” 写 `/opt/desmond_md_pipeline`？**
-`SCH_WORK_ROOT` 被错误地设成了代码目录。`unset SCH_WORK_ROOT`，或显式设置一个有
-写权限的目录。
-
-**Q：`check_env.sh` 报 license FAIL？**
-确认 `/opt/schrodinger2021-2/license` 可读，或由管理员配置
-`SCHRODINGER_LICENSE_FILE` / `LM_LICENSE_FILE`。不要复制 license 到共享目录。
-
-**Q：作业提交后找不到输出？**
-看 `$SCH_WORK_ROOT/projects/<name>/logs/pbs/*.out` 和 `logs/*.log`。
-
-**Q：重新 init 到别的目录后，旧项目去哪了？**
-旧项目仍留在旧工作区，不会移动。可以用
-`/opt/desmond_md_pipeline/scripts/status.sh /旧工作区/projects/<name>` 查看，
-或继续在旧工作区运行命令。新工作区只影响之后的提交。
-
-**Q：`source ~/.bashrc` 后还是旧 root / 别名不生效？**
-如果当前 shell 已经有 `SCH_WORK_ROOT`，托管块不会覆盖它；执行
-`unset SCH_WORK_ROOT && source ~/.bashrc`。别名只在交互 bash 中生效，
-`ssh host desmond-status` 或脚本里请用绝对路径或显式 `export`。
-
-**Q：`status.sh` 为什么没有 ETA？**
-queued/running 的非 MD 阶段没有可靠进度源，只显示 elapsed 和 PBS walltime
-余量。MD 会先查项目目录，再查共享 scratch
-（`SCH_SCRATCH_DIR`，默认 `/home/sch/tmp/$USER`，以及旧的 `$HOME/tmp/$USER`）；
-目录名形如 `desmond_md_job_<P>*/`，通常 MD 开始后
-几分钟内即可显示 ETA；如果日志还没出现，会显示 `engine log not found yet`，
-稍后重试即可。
-
-**Q：`status.sh` 的警告/错误包含旧运行吗？**
-不包含。它按当前 `jobs.env` 的 `SUBMITTED_AT` 过滤，只显示本次提交之后的
-`WARN`/`FATAL`；需要历史记录时直接查看 `logs/pipeline.log`。
-
-**Q：`status.sh` 不显示节点/GPU 了吗？**
-是的。需要时手动运行 `qstat -u "$USER"`、`pbsnodes -a` 或
-`qstat -f -1 <jobid>`。
-
-**Q：可以多人同时用同一个体系名吗？**
-可以。只要各自的 `SCH_WORK_ROOT` 不同，输出互不冲突；不要共享 `SCH_WORK_ROOT`。
-
----
-
-*最后更新：2026-11-19*
+*最后更新：2026-12-03*

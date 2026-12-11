@@ -14,6 +14,7 @@ EOF
 chmod +x "$FAKE_SCHRODINGER/run"
 
 WORK="$SANDBOX/work"
+printf 'SCH_WORK_ROOT=%s\n' "$WORK" > "$WORK/.desmond_work_root"
 make_collect_project() {
     local dir_name="$1"
     local system_name="$2"
@@ -97,6 +98,19 @@ assert_eq 2 "$rc" "two project arguments exit"
 rc=0
 run_collect --color=never --bogus >/dev/null 2>&1 || rc=$?
 assert_eq 2 "$rc" "unknown option exit"
+
+# ---------------------------------------------------------------------------
+# Marker-based selection: no SCH_WORK_ROOT, cwd inside the work root.
+# ---------------------------------------------------------------------------
+out="$( cd "$WORK/projects/p2" && env -i PATH="$SANDBOX/bin:/usr/bin:/bin" \
+    HOME="$SANDBOX/home" USER=testuser LC_ALL=C TZ=UTC \
+    SCHRODINGER="$FAKE_SCHRODINGER" SCH_SCRATCH_DIR="$SANDBOX/scratch" \
+    bash "$REPO_ROOT/scripts/collect_results.sh" --color=never p1 2>&1 )"
+rc=$?
+assert_eq 0 "$rc" "collect marker selection exit"
+assert_contains "$out" "Review $WORK/results/mmgbsa_summary.md" "collect marker root output"
+summary="$(cat "$WORK/results/mmgbsa_summary.md")"
+assert_contains "$summary" "| p1 |" "collect marker keeps p1"
 
 # ---------------------------------------------------------------------------
 # Color switch and help.

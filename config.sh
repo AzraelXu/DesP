@@ -10,10 +10,13 @@
 #   1. environment variables (because of ${VAR:-default})
 #   2. systems/<name>.conf
 # SCH_WORK_ROOT resolves from, in order: an explicit environment value, the
-# nearest .desmond_work_root marker at or above the current directory, and
-# finally $HOME/desmond_md_work. init_user.sh creates the marker in the
-# directory where it is run.
-# PIPELINE_WORK_ROOT is kept as a deprecated alias.
+# deprecated PIPELINE_WORK_ROOT, the nearest .desmond_work_root marker at or
+# above the current directory, DESMOND_DEFAULT_WORK_ROOT (an optional
+# bashrc/site fallback), and finally $HOME/desmond_md_work. init_user.sh
+# creates the marker in the directory where it is run.
+# DESMOND_DEFAULT_WORK_ROOT is a *default*, not a switch: the managed
+# ~/.bashrc block exports it instead of SCH_WORK_ROOT so that a marker in the
+# current directory always wins over the last initialized project.
 # WORK_ROOT is intentionally NOT read from the environment: it commonly
 # collides with unrelated software. Old project.resolved.conf files that set
 # WORK_ROOT are migrated by load_project_env() in scripts/lib/common.sh.
@@ -23,11 +26,15 @@
 
 # ---------------- Work root (multi-user) ----------------
 # Precedence:
-#   1. explicit SCH_WORK_ROOT (or deprecated PIPELINE_WORK_ROOT);
-#   2. nearest .desmond_work_root marker at or above the current directory;
-#   3. $HOME/desmond_md_work.
+#   1. explicit SCH_WORK_ROOT;
+#   2. deprecated explicit PIPELINE_WORK_ROOT;
+#   3. nearest .desmond_work_root marker at or above the current directory;
+#   4. DESMOND_DEFAULT_WORK_ROOT (managed ~/.bashrc or site default);
+#   5. $HOME/desmond_md_work.
 # init_user.sh writes the marker in the directory where it is run, so commands
 # started from inside a work root resolve the same root from any subdirectory.
+# The managed block exports only DESMOND_DEFAULT_WORK_ROOT, never
+# SCH_WORK_ROOT, so `cd` into a work root switches automatically.
 _sch_find_work_root() {
     local d marker_root
     d="$(pwd -P 2>/dev/null || true)"
@@ -62,6 +69,8 @@ fi
 if [[ -z "${SCH_WORK_ROOT:-}" ]]; then
     if SCH_WORK_ROOT="$(_sch_find_work_root)"; then
         :
+    elif [[ -n "${DESMOND_DEFAULT_WORK_ROOT:-}" ]]; then
+        SCH_WORK_ROOT="${DESMOND_DEFAULT_WORK_ROOT}"
     else
         SCH_WORK_ROOT="${HOME}/desmond_md_work"
     fi

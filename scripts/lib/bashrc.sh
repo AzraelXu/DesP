@@ -5,7 +5,9 @@
 DESMOND_BRC_BEGIN='# >>> desmond_md_pipeline (managed by init_user.sh) >>>'
 DESMOND_BRC_END='# <<< desmond_md_pipeline <<<'
 
-# Print the SCH_WORK_ROOT recorded in the managed block, if any.
+# Print the default work root recorded in the managed block, if any.
+# Understands both the current DESMOND_DEFAULT_WORK_ROOT format and the
+# legacy SCH_WORK_ROOT format written by older init_user.sh versions.
 desmond_bashrc_managed_work_root() {
     local brc="$1"
     [[ -f "$brc" ]] || return 1
@@ -13,9 +15,9 @@ desmond_bashrc_managed_work_root() {
         { line = $0; sub(/\r$/, "", line) }
         line == b { inblk = 1; next }
         line == e { inblk = 0; next }
-        inblk && line ~ /^[[:space:]]*export SCH_WORK_ROOT=/ {
+        inblk && line ~ /^[[:space:]]*export (SCH_WORK_ROOT|DESMOND_DEFAULT_WORK_ROOT)=/ {
             v = line
-            sub(/^[[:space:]]*export SCH_WORK_ROOT=/, "", v)
+            sub(/^[[:space:]]*export (SCH_WORK_ROOT|DESMOND_DEFAULT_WORK_ROOT)=/, "", v)
             if (v ~ /^\047.*\047$/) {
                 v = substr(v, 2, length(v) - 2)
             } else if (v ~ /^".*"$/) {
@@ -34,6 +36,19 @@ desmond_bashrc_managed_work_root() {
     ' "$brc"
 }
 
+# Return 0 when the managed block still exports SCH_WORK_ROOT (legacy format).
+desmond_bashrc_exports_sch_work_root() {
+    local brc="$1"
+    [[ -f "$brc" ]] || return 1
+    awk -v b="$DESMOND_BRC_BEGIN" -v e="$DESMOND_BRC_END" '
+        { line = $0; sub(/\r$/, "", line) }
+        line == b { inblk = 1; next }
+        line == e { inblk = 0; next }
+        inblk && line ~ /^[[:space:]]*export SCH_WORK_ROOT=/ { found = 1 }
+        END { exit !found }
+    ' "$brc"
+}
+
 # Render the managed block to stdout.
 # Usage: desmond_bashrc_render <work_root> <alias_name=script_path>...
 desmond_bashrc_render() {
@@ -41,8 +56,54 @@ desmond_bashrc_render() {
     shift
     printf '%s\n' "$DESMOND_BRC_BEGIN"
     printf 'if [[ -z "${SCH_WORK_ROOT:-}" ]]; then\n'
-    printf "  export SCH_WORK_ROOT='%s'\n" "$root"
+    printf "  export DESMOND_DEFAULT_WORK_ROOT='%s'\n" "$root"
     printf 'fi\n'
+    cat <<'DESMOND_USE_FN'
+# Pin SCH_WORK_ROOT for the current shell. With no argument, resolve the
+# nearest .desmond_work_root at or above $PWD.
+desmond-use() {
+    local target="${1:-}" root="" d=""
+    case "$target" in
+        -h|--help)
+            printf 'Usage: desmond-use [DIR]\n'
+            printf 'Pin SCH_WORK_ROOT for this shell. With no DIR, use the nearest marker at/above $PWD.\n'
+            return 0
+            ;;
+        -*)
+            printf 'desmond-use: unknown option: %s\n' "$target" >&2
+            return 2
+            ;;
+    esac
+    if [[ -z "$target" ]]; then
+        d="$(pwd -P 2>/dev/null || printf '%s' "$PWD")"
+    else
+        d="$(cd "$target" 2>/dev/null && pwd -P)" || {
+            printf 'desmond-use: not a directory: %s\n' "$target" >&2
+            return 1
+        }
+        if [[ -f "$d/.desmond_work_root" || -d "$d/projects" ]]; then
+            root="$d"
+        fi
+    fi
+    if [[ -z "$root" ]]; then
+        while [[ -n "$d" ]]; do
+            if [[ -f "$d/.desmond_work_root" ]]; then
+                root="$d"
+                break
+            fi
+            [[ "$d" == "/" ]] && break
+            d="$(dirname "$d")"
+        done
+    fi
+    if [[ -z "$root" ]]; then
+        printf 'desmond-use: no .desmond_work_root at or above %s\n' "${target:-$PWD}" >&2
+        return 1
+    fi
+    export SCH_WORK_ROOT="$root"
+    printf 'SCH_WORK_ROOT=%s (pinned for this shell)\n' "$SCH_WORK_ROOT"
+    printf 'Restore automatic selection: unset SCH_WORK_ROOT\n'
+}
+DESMOND_USE_FN
     local pair name path
     for pair in "$@"; do
         name="${pair%%=*}"

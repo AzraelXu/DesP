@@ -426,6 +426,20 @@ assert_contains "$out" "1 completed project(s) already reported (use --all to sh
     "summary only when all projects are hidden"
 
 # ---------------------------------------------------------------------------
+# Marker-based selection: no SCH_WORK_ROOT, cwd inside the work root.
+# ---------------------------------------------------------------------------
+printf 'SCH_WORK_ROOT=%s\n' "$work" > "$work/.desmond_work_root"
+out="$( cd "$work/projects/p" && env -i PATH="$SANDBOX/bin:/usr/bin:/bin" \
+    HOME="$SANDBOX/home" USER=testuser LC_ALL=C TZ=UTC \
+    QSTAT="$SANDBOX/bin/qstat" QSTAT_FIXTURE_DIR="$SANDBOX/qstat" \
+    QSTAT_LOG="$QSTAT_LOG" PBSNODES="$SANDBOX/bin/pbsnodes" \
+    SCHRODINGER="$SANDBOX/no-schrodinger" STATUS_NOW="$now" \
+    bash "$REPO_ROOT/scripts/status.sh" 2>&1 )"
+rc=$?
+assert_eq 0 "$rc" "status marker selection exit"
+assert_contains "$out" "Project : p" "status marker selects work root"
+
+# ---------------------------------------------------------------------------
 # Argument validation.
 # ---------------------------------------------------------------------------
 reset_status_state

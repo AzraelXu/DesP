@@ -23,8 +23,10 @@ Usage: init_user.sh [options]
 Options:
   --work-root DIR   Use DIR as the work root (default: current directory).
   -f, --force       Allow unsafe locations (pipeline source tree, $HOME, /,
-                    /tmp) and replace a ~/.bashrc block that points elsewhere.
-  --no-bashrc       Do not modify ~/.bashrc.
+                    /tmp) and replace a ~/.bashrc default that points elsewhere.
+                    Not needed with --no-bashrc.
+  --no-bashrc       Do not modify ~/.bashrc; the new root remains selectable
+                    by its .desmond_work_root marker.
   --color MODE      Color output: auto (default), always, or never.
   -h, --help        Show this help.
 
@@ -331,7 +333,14 @@ fi
 if [[ -n "$MANAGED_OLD" ]]; then
     CANON_MANAGED="$(canon_path "$MANAGED_OLD")"
     if [[ "$CANON_MANAGED" != "$CANON_SELECTED" ]]; then
-        refuse "${BASHRC} already points SCH_WORK_ROOT at ${CANON_MANAGED}; refusing to change it to ${CANON_SELECTED}"
+        if [[ "$NO_BASHRC" == "no" ]]; then
+            refuse "${BASHRC} already sets the default work root to ${CANON_MANAGED}; refusing to change it to ${CANON_SELECTED}"
+        else
+            warn "${BASHRC} still sets the default work root to ${CANON_MANAGED}; the global default is unchanged"
+            if desmond_bashrc_exports_sch_work_root "$BASHRC"; then
+                warn "${BASHRC} uses a legacy block that exports SCH_WORK_ROOT; run unset SCH_WORK_ROOT (or rewrite the block) to enable marker selection"
+            fi
+        fi
     fi
 fi
 
@@ -435,6 +444,7 @@ ALIASES=(
     "desmond-status=${PIPELINE_ROOT}/scripts/status.sh"
     "desmond-results=${PIPELINE_ROOT}/scripts/collect_results.sh"
     "desmond-systems=${PIPELINE_ROOT}/scripts/generate_systems.sh"
+    "desmond-root=${PIPELINE_ROOT}/bin/desmond-root"
 )
 
 BASHRC_OK="no"
@@ -515,25 +525,28 @@ echo
 if [[ "$BASHRC_OK" == "yes" ]]; then
     header "Shell setup:"
     echo "  Updated ${BASHRC} (managed block):"
-    printf "    export SCH_WORK_ROOT='%s'  " "$SCH_WORK_ROOT"
-    debug "(only when it is not already set)"
-    echo "    aliases: desmond-init desmond-check desmond-smoke desmond-submit desmond-batch desmond-status desmond-results desmond-systems"
+    printf "    export DESMOND_DEFAULT_WORK_ROOT='%s'  " "$SCH_WORK_ROOT"
+    debug "(only when SCH_WORK_ROOT is not already set)"
+    echo "    aliases: desmond-init desmond-check desmond-smoke desmond-submit desmond-batch desmond-status desmond-results desmond-systems desmond-root"
+    echo "    function: desmond-use [DIR]"
     echo "  For the current shell:"
     if [[ -n "$CALLER_SCH_WORK_ROOT" && "$CALLER_SCH_WORK_ROOT" != "$SCH_WORK_ROOT" ]]; then
         echo "    unset SCH_WORK_ROOT && source ${BASHRC}"
     else
         echo "    source ${BASHRC}"
     fi
-    echo "  New interactive shells pick this up automatically."
+    echo "  New shells select a work root by its .desmond_work_root marker;"
+    echo "  this default applies only outside every work root."
 else
     header "Shell setup (manual):"
-    printf '  export SCH_WORK_ROOT=%q\n' "$SCH_WORK_ROOT"
+    printf '  export DESMOND_DEFAULT_WORK_ROOT=%q   # optional global fallback\n' "$SCH_WORK_ROOT"
     _pair=""
     for _pair in "${ALIASES[@]}"; do
         printf '  alias %s=%q\n' "${_pair%%=*}" "${_pair#*=}"
     done
-    echo "  Aliases only work in interactive shells; scripts/cron need the"
-    echo "  absolute script paths or an exported SCH_WORK_ROOT."
+    echo "  Inside ${SCH_WORK_ROOT}, the marker selects this root automatically."
+    echo "  Aliases only work in interactive shells; scripts/cron should use"
+    echo "  ${PIPELINE_ROOT}/bin/desmond-* or source config.sh explicitly."
 fi
 echo
 _steps=()

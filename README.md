@@ -34,7 +34,7 @@ PBS 作业，用 `afterok` 依赖串联：
 |---|---|---|
 | `README.md`（本文） | 管理员 | 部署、配置、PBS 内部设计、升级、排错、验收 |
 | `TUTORIAL.md` | 普通用户 | 详细使用教程、参数、输出与结果解读 |
-| `MULTIUSER.md` | 普通用户 | 共享安装快速上手 |
+| `MULTIUSER.md` | 新用户 | 首次初始化、新建/切换工作区的命令速查（旧版迁移与详细说明见 TUTORIAL） |
 
 维护约定：用户文档只保留使用相关内容；部署、内部实现、验证记录和排错细节
 放在本文。三份文档的最后更新时间应同步。
@@ -136,22 +136,35 @@ sudo rsync -a --delete \
 
 `SCH_WORK_ROOT` 判定：
 
-1. 显式 `SCH_WORK_ROOT` 或 `PIPELINE_WORK_ROOT`；
-2. 从当前目录逐级向上查找最近的 `.desmond_work_root` 标记；标记所在目录就是
+1. 显式 `SCH_WORK_ROOT`；
+2. 弃用的显式 `PIPELINE_WORK_ROOT`；
+3. 从当前目录逐级向上查找最近的 `.desmond_work_root` 标记；标记所在目录就是
    工作区（`init_user.sh` 在运行目录创建该标记）；
-3. 否则使用 `$HOME/desmond_md_work`。
+4. `DESMOND_DEFAULT_WORK_ROOT`（可选的 `~/.bashrc` / 站点默认值）；
+5. 否则使用 `$HOME/desmond_md_work`。
 
 `init_user.sh` 的默认工作区是**运行命令时的当前目录**；只有该目录不可写（或
 路径含空格等不支持字符）时才回退到 `$HOME/desmond_md_work`。`--force` 用于
 显式允许在源码树、`$HOME`、`/`、`/tmp` 等位置初始化，或替换 `~/.bashrc` 中
-指向其他 root 的托管块。init 还会在 `~/.bashrc` 写入托管块，导出
-`SCH_WORK_ROOT` 并配置 `desmond-init`、`desmond-check`、`desmond-smoke`、
-`desmond-submit`、`desmond-batch`、`desmond-status`、`desmond-results`、
-`desmond-systems` 别名。
+指向其他 root 的托管块（`--no-bashrc` 时不需要）。init 写入的托管块只导出
+`DESMOND_DEFAULT_WORK_ROOT`，**不再导出 `SCH_WORK_ROOT`**；因此 `cd` 进入任意
+带 marker 的工作区时，marker 自动优先。托管块同时配置 `desmond-init`、
+`desmond-check`、`desmond-smoke`、`desmond-submit`、`desmond-batch`、
+`desmond-status`、`desmond-results`、`desmond-systems`、`desmond-root` 别名，
+以及 `desmond-use [DIR]` shell 函数。
 
-从旧版本升级：在旧工作区里重新运行一次 `init_user.sh` 即可补上
-`.desmond_work_root` 标记（项目和输出不动）；也可以继续显式
-`export SCH_WORK_ROOT=<旧路径>`。
+`bin/desmond-*` 是同一组命令的可执行入口（不依赖交互 shell 别名），适合
+`ssh host /opt/desmond_md_pipeline/bin/desmond-status`、cron 和作业脚本。
+设置 `PATH=/opt/desmond_md_pipeline/bin:$PATH` 后可零配置使用。`desmond-root`
+打印当前目录/环境下实际生效的 root；`desmond-use DIR` 在当前 shell 固定一个
+root（`unset SCH_WORK_ROOT` 恢复自动选择）。
+
+从旧版本升级：部署新代码后，在原默认工作区重跑一次
+`init_user.sh --no-systems`（同一 root，无需 `--force`），把旧 block 从
+`export SCH_WORK_ROOT` 改写为 `export DESMOND_DEFAULT_WORK_ROOT`；项目和输出
+不动。旧格式 block 仍可继续工作，但 `cd` 自动切换只有在 block 升级后才会生效。
+直接读取环境变量 `$SCH_WORK_ROOT` 的用户脚本应改为 source `config.sh` 或调用
+`desmond-root`。
 
 命名迁移：`WORK_ROOT` 已更名为 `SCH_WORK_ROOT`。新提交不再读取环境变量
 `WORK_ROOT`（避免与其他软件冲突）；`PIPELINE_WORK_ROOT` 保留为弃用别名。
@@ -311,7 +324,7 @@ PBS 可通过 `PBS_GPUFILE` 和/或 `CUDA_VISIBLE_DEVICES` 告知作业分配到
 /opt/desmond_md_pipeline/
 ├── README.md                    管理员手册（本文）
 ├── TUTORIAL.md                  用户详细教程
-├── MULTIUSER.md                 用户快速上手
+├── MULTIUSER.md                 新用户快速上手（初始化/新建/切换工作区）
 ├── config.sh                    机器/PBS/科学默认参数
 ├── systems/example.conf.example 体系配置模板
 ├── pbs/*.pbs.in                 PBS 模板（提交时渲染）
@@ -658,7 +671,13 @@ $SCHRODINGER/run thermal_mmgbsa.py <md-out.cms> \
 - 代码只读共享，所有用户运行同一份脚本；
 - 每个用户独立 `SCH_WORK_ROOT`；默认是运行 `init_user.sh` 的目录（记录在
   `.desmond_work_root`），不可写时回退 `$HOME/desmond_md_work`；`~/.bashrc`
-  托管块导出该路径并配置 `desmond-*` 别名；
+  托管块导出 `DESMOND_DEFAULT_WORK_ROOT`（仅在 `SCH_WORK_ROOT` 未设置时）并配置
+  `desmond-*` 别名；
+- 一个用户可以保留多个工作区：进入任意带 `.desmond_work_root` 的目录时，marker
+  自动选中该工作区；`DESMOND_DEFAULT_WORK_ROOT` 只在该目录树之外兜底。旧工作区
+  不会被移动或删除；
+- 管理员可把 `/opt/desmond_md_pipeline/bin` 加入全站 `PATH`，这样交互 shell、
+  非交互命令和 PBS 作业都能直接使用 `desmond-*`；
 - `project.resolved.conf` 冻结提交时的参数，升级代码不会改变已提交项目的
   科学参数；
 - 每个用户用自己的账号提交 PBS 作业，作业和输出归该用户；
@@ -692,6 +711,20 @@ sudo ln -sfn /opt/desmond_md_pipeline-<date> /opt/desmond_md_pipeline
 ```
 
 回滚时把软链接指回旧版本。用户不需要复制代码，下一次运行自动使用新版本。
+
+部署后确认 `bin/desmond-*` 为 `0755 root:root`，并在
+`/etc/profile.d/desmond_md.sh` 中加入：
+
+```sh
+case ":${PATH}:" in
+  *:/opt/desmond_md_pipeline/bin:*) ;;
+  *) export PATH="/opt/desmond_md_pipeline/bin:${PATH}" ;;
+esac
+```
+
+`/etc/profile.d` 只覆盖登录 shell；非交互场景请用绝对路径或
+`bash -lc 'desmond-status'`。已开终端需要 `unset SCH_WORK_ROOT`（或重开）才能
+让新版 marker 解析生效。
 
 ### 10.2 签名与续跑
 
@@ -830,4 +863,4 @@ qstat -f <jobid>
 
 ---
 
-*最后更新：2026-11-19*
+*最后更新：2026-12-03*

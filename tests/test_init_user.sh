@@ -18,9 +18,13 @@ assert_file_exists "$w1/systems/example.conf"
 assert_not_exists "$w1/systems/gda10_pilot.conf"
 assert_file_exists "$h1/.bashrc"
 bashrc="$(cat "$h1/.bashrc")"
-assert_contains "$bashrc" "export SCH_WORK_ROOT='$w1'" "bashrc export"
+assert_contains "$bashrc" "export DESMOND_DEFAULT_WORK_ROOT='$w1'" "bashrc default export"
+assert_not_contains "$bashrc" "export SCH_WORK_ROOT='" "bashrc does not export SCH_WORK_ROOT"
+assert_contains "$bashrc" "desmond-use()" "bashrc desmond-use function"
 assert_contains "$bashrc" "alias desmond-init=$REPO_ROOT/scripts/init_user.sh" "bashrc init alias"
 assert_contains "$bashrc" "alias desmond-status=$REPO_ROOT/scripts/status.sh" "bashrc status alias"
+bash -n "$h1/.bashrc"
+assert_eq 0 "$?" "managed block syntax"
 
 parsed="$(bash -c 'source "$1"; desmond_bashrc_managed_work_root "$2"' \
     _ "$REPO_ROOT/scripts/lib/bashrc.sh" "$h1/.bashrc")"
@@ -39,6 +43,19 @@ printf '%s\n' '# >>> desmond_md_pipeline (managed by init_user.sh) >>>' \
 parsed="$(bash -c 'source "$1"; desmond_bashrc_managed_work_root "$2"' \
     _ "$REPO_ROOT/scripts/lib/bashrc.sh" "$quoted")"
 assert_eq "/path;with;special" "$parsed" "single-quoted managed root parser"
+newfmt="$SANDBOX/newfmt.bashrc"
+printf '%s\n' '# >>> desmond_md_pipeline (managed by init_user.sh) >>>' \
+    "export DESMOND_DEFAULT_WORK_ROOT='/new/default'" \
+    '# <<< desmond_md_pipeline <<<' > "$newfmt"
+parsed="$(bash -c 'source "$1"; desmond_bashrc_managed_work_root "$2"' \
+    _ "$REPO_ROOT/scripts/lib/bashrc.sh" "$newfmt")"
+assert_eq "/new/default" "$parsed" "new-format managed root parser"
+has_legacy="$(bash -c 'source "$1"; if desmond_bashrc_exports_sch_work_root "$2"; then echo yes; else echo no; fi' \
+    _ "$REPO_ROOT/scripts/lib/bashrc.sh" "$legacy")"
+assert_eq "yes" "$has_legacy" "legacy block detector true"
+has_legacy="$(bash -c 'source "$1"; if desmond_bashrc_exports_sch_work_root "$2"; then echo yes; else echo no; fi' \
+    _ "$REPO_ROOT/scripts/lib/bashrc.sh" "$newfmt")"
+assert_eq "no" "$has_legacy" "new block is not legacy"
 
 # ---------------------------------------------------------------------------
 # Idempotent re-run: one block, byte-identical file.
@@ -63,6 +80,7 @@ assert_eq 0 "$rc" "--no-bashrc exit"
 assert_not_exists "$h2/.bashrc"
 assert_file_exists "$w2/.desmond_work_root"
 assert_contains "$out" "Shell setup (manual)" "manual shell setup"
+assert_contains "$out" "DESMOND_DEFAULT_WORK_ROOT" "manual default export"
 
 # ---------------------------------------------------------------------------
 # Changing the managed root requires --force.
@@ -81,10 +99,42 @@ if (( rc != 0 )); then pass; else fail "init in /tmp without --force should fail
 diff -q "$SANDBOX/bashrc.before-change" "$h3/.bashrc" >/dev/null
 assert_eq 0 "$?" "bashrc unchanged after refusal"
 assert_file_exists "$w3/.desmond_work_root"
+
+# --no-bashrc does not modify ~/.bashrc, so it must not require --force.
+# Use /var/tmp: the separate /tmp safety guard still requires --force.
+if w4nb="$(mktemp -d /var/tmp/desmond_test_nb.XXXXXX 2>/dev/null)"; then
+    cp "$h3/.bashrc" "$SANDBOX/bashrc.before-nobashrc"
+    out="$(INIT_HOME="$h3" run_init "$w4nb" --no-bashrc)"
+    rc=$?
+    assert_eq 0 "$rc" "--no-bashrc change without --force"
+    diff -q "$SANDBOX/bashrc.before-nobashrc" "$h3/.bashrc" >/dev/null
+    assert_eq 0 "$?" "bashrc unchanged by --no-bashrc"
+    assert_file_exists "$w4nb/.desmond_work_root"
+    assert_contains "$out" "global default is unchanged" "--no-bashrc default warning"
+    rm -rf "$w4nb"
+else
+    pass
+fi
+
+# A legacy block gets a migration warning under --no-bashrc.
+if w4legacy="$(mktemp -d /var/tmp/desmond_test_legacy.XXXXXX 2>/dev/null)"; then
+    h3leg="$(fresh_home h3leg)"
+    printf '%s\n' '# >>> desmond_md_pipeline (managed by init_user.sh) >>>' \
+        "export SCH_WORK_ROOT='$w3'" \
+        '# <<< desmond_md_pipeline <<<' > "$h3leg/.bashrc"
+    out="$(INIT_HOME="$h3leg" run_init "$w4legacy" --no-bashrc)"
+    rc=$?
+    assert_eq 0 "$rc" "legacy block --no-bashrc exit"
+    assert_contains "$out" "legacy block" "legacy block warning"
+    rm -rf "$w4legacy"
+else
+    pass
+fi
+
 out="$(INIT_HOME="$h3" run_init "$w4" --force)"
 rc=$?
 assert_eq 0 "$rc" "root change with --force"
-assert_contains "$(cat "$h3/.bashrc")" "export SCH_WORK_ROOT='$w4'" "bashrc points at new root"
+assert_contains "$(cat "$h3/.bashrc")" "export DESMOND_DEFAULT_WORK_ROOT='$w4'" "bashrc points at new root"
 assert_file_exists "$w3/.desmond_work_root"
 if compgen -G "$h3/.bashrc.desmond.bak.*" >/dev/null; then
     fail "init created a .bashrc backup"
@@ -114,7 +164,7 @@ out="$(INIT_HOME="$h5" run_init "$w6" --force)"
 rc=$?
 assert_eq 0 "$rc" "symlink bashrc exit"
 if [[ -L "$h5/.bashrc" ]]; then pass; else fail "~/.bashrc symlink was replaced"; fi
-assert_contains "$(cat "$h5/dotfiles/bashrc")" "export SCH_WORK_ROOT='$w6'" "symlink target updated"
+assert_contains "$(cat "$h5/dotfiles/bashrc")" "export DESMOND_DEFAULT_WORK_ROOT='$w6'" "symlink target updated"
 
 # ---------------------------------------------------------------------------
 # Unbalanced markers: do not touch the file, but init still succeeds.
@@ -194,7 +244,7 @@ out="$(INIT_HOME="$h11" run_init "$w11" --work-root "$target11" --force)"
 rc=$?
 assert_eq 0 "$rc" "--work-root exit"
 assert_file_exists "$target11/.desmond_work_root"
-assert_contains "$(cat "$h11/.bashrc")" "export SCH_WORK_ROOT='$target11'" "--work-root export"
+assert_contains "$(cat "$h11/.bashrc")" "export DESMOND_DEFAULT_WORK_ROOT='$target11'" "--work-root export"
 
 h12="$(fresh_home h12)"
 w12="$SANDBOX/w12"
@@ -204,7 +254,7 @@ out="$(INIT_HOME="$h12" INIT_SCH_WORK_ROOT="$target12" run_init "$w12" --force)"
 rc=$?
 assert_eq 0 "$rc" "explicit env exit"
 assert_file_exists "$target12/.desmond_work_root"
-assert_contains "$(cat "$h12/.bashrc")" "export SCH_WORK_ROOT='$target12'" "explicit env export"
+assert_contains "$(cat "$h12/.bashrc")" "export DESMOND_DEFAULT_WORK_ROOT='$target12'" "explicit env export"
 
 # ---------------------------------------------------------------------------
 # Batch generation during init (fake Schrodinger, no real structures).
