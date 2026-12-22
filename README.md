@@ -17,12 +17,19 @@ PBS 作业，用 `afterok` 依赖串联：
 [md]    1 GPU    5 段 NPT 弛豫 + 生产 MD
         │ afterok
         ├──────────────► [analysis] CPU  对齐 + RMSD + 出图
+        │                    └─► [contacts] CPU  蛋白–配体接触图（非阻塞）
         └──────────────► [mmgbsa]   CPU  MM-GBSA
 ```
 
 关键设计：
 
 - 每个阶段一个 PBS 作业，资源、日志、依赖都写在 PBS 层；
+- 接触图单独成作业，只依赖 analysis，不阻塞 MM-GBSA；失败只记录警告，
+  收集时不会交付过期或不成对的图；
+- 旧项目可用 `desmond-submit <项目>/system.conf.snapshot --from contacts`
+  只补接触图。PSE 使用持久化的项目名称登记，同名项目不会互相覆盖；
+- `desmond-continue <项目>` 可从一个已完成 MD 的轨迹末帧建立独立的 300 ns
+  新项目。它重新生成速度，不是检查点重启；原项目保持不变；
 - GPU 作业内部用 `multisim -HOST localhost -WAIT`，不依赖、也不修改站点的
   `schrodinger.hosts`；
 - 每个 min/MD 只申请 1 张 GPU，每节点 GPU 数只影响并发；
@@ -149,7 +156,7 @@ sudo rsync -a --delete \
 指向其他 root 的托管块（`--no-bashrc` 时不需要）。init 写入的托管块只导出
 `DESMOND_DEFAULT_WORK_ROOT`，**不再导出 `SCH_WORK_ROOT`**；因此 `cd` 进入任意
 带 marker 的工作区时，marker 自动优先。托管块同时配置 `desmond-init`、
-`desmond-check`、`desmond-smoke`、`desmond-submit`、`desmond-batch`、
+`desmond-check`、`desmond-smoke`、`desmond-submit`、`desmond-batch`、`desmond-repeat`、
 `desmond-status`、`desmond-results`、`desmond-systems`、`desmond-root` 别名，
 以及 `desmond-use [DIR]` shell 函数。
 
@@ -178,11 +185,13 @@ root（`unset SCH_WORK_ROOT` 恢复自动选择）。
 | `PBS_QUEUE` | `batch` | 队列名；空则省略 `#PBS -q` |
 | `PBS_PPN_PREP` | 4 | prep CPU 核数 |
 | `PBS_PPN_ANALYSIS` | 1 | analysis CPU 核数 |
+| `PBS_PPN_CONTACTS` | 1 | 接触图 CPU 核数 |
 | `PBS_PPN_MMGBSA` | 8 | MM-GBSA Prime 子作业数 |
 | `PBS_WALLTIME_PREP` | `24:00:00` | prep walltime |
 | `PBS_WALLTIME_MIN` | `06:00:00` | min walltime |
 | `PBS_WALLTIME_MD` | `96:00:00` | MD walltime |
 | `PBS_WALLTIME_ANALYSIS` | `12:00:00` | analysis walltime |
+| `PBS_WALLTIME_CONTACTS` | `01:00:00` | 接触图 walltime |
 | `PBS_WALLTIME_MMGBSA` | `48:00:00` | MM-GBSA walltime |
 | `GPU_LICENSE` | `DESMOND_GPGPU:1` | 单个 GPU 作业的 license 串 |
 | `MD_MAX_WALLTIME_SEC` | `0` | 0 = 不启用；`auto` = MD walltime − 30 min |
@@ -333,6 +342,9 @@ PBS 可通过 `PBS_GPUFILE` 和/或 `CUDA_VISIBLE_DEVICES` 告知作业分配到
 │   ├── stages/                  10_prepwizard ... 60_mmgbsa
 │   ├── submit_system.sh         单体系：渲染 + qsub 依赖链
 │   ├── submit_batch.sh          多体系批量提交
+│   ├── submit_repeats.sh        按 MM-GBSA 阈值提交二次 MD（r1/r2…）
+│   ├── repeat_selection.py      repeat 选择、id 分配、配置生成
+│   ├── submit_repeats.py        repeat CLI、提交、并发与清单
 │   ├── submit_smoke.sh          GPU/license/环境冒烟
 │   ├── check_env.sh             登录节点环境检查
 │   ├── status.sh                当前阶段 / ETA / 本 run WARN-FATAL；完成项目只提醒一次
@@ -643,6 +655,10 @@ $SCHRODINGER/run python3 tools/generate_rmsd_plots.py \
 Schrödinger 自带环境的 pandas/xlsxwriter 版本提示可忽略，XLSX 仍能写出。
 输出在 `analysis/align/`、`analysis/rmsd/`，并复制到 `results/`。
 
+`collect_results.sh` 还会从对齐轨迹生成 `results/pse/<P>.pse`，帧数 =
+`round(MD_TIME_NS/10)`（300 ns → 30 帧，至少 1 帧；两帧及以上含首末帧，
+受轨迹实际帧数限制）。
+
 ### 8.6 `60_mmgbsa.sh`
 
 ```bash
@@ -663,6 +679,49 @@ $SCHRODINGER/run thermal_mmgbsa.py <md-out.cms> \
 
 输出：`analysis/mmgbsa/mmgbsa_<P>-prime-out.csv`、`summary.md`、
 `results/mmgbsa_summary.md`。
+
+### 8.7 `desmond-repeat`：按 MM-GBSA 阈值做二次 MD（r1/r2…）
+
+从已完成的首轮项目中按 **mean `r_psp_MMGBSA_dG_Bind`（kcal/mol，≤ 阈值）**
+筛选化合物，用首轮 min 输出 CMS 作为起点、新随机种子，提交独立的重复 MD：
+
+```bash
+# 只打印入选清单，不写任何文件
+desmond-repeat --gb-cutoff -100 --dry-run
+
+# 正式提交（默认 r1；repeat-owned 目标已存在时自动用 r2）
+desmond-repeat --gb-cutoff -100
+
+# 限制在飞链数；严格跳过已存在目标
+desmond-repeat --gb-cutoff -100 --max-parallel 2
+desmond-repeat --gb-cutoff -100 --on-existing skip
+```
+
+设计要点：
+
+- **起点**：复制 `projects/<P>/desmond_min_job_<P>/desmond_min_job_<P>-out.cms`
+  到 r1 项目，然后执行现有 `submit_system.sh <conf> --from md` 链
+  （md → analysis → mmgbsa）。PrepWizard/min 不重跑；科学参数从 r0
+  `project.resolved.conf` 读取，只有 `MD_SEED` 和输出路径变化。
+- **命名**：`SYSTEM_NAME=<P>_r1`、`PROJECT_DIR=projects/<P>_r1`；生成配置在
+  `systems/repeats/<P>.<rN>.conf`（不在 `systems/*.conf` 顶层，`desmond-batch
+  systems/` 不会误提交）。`RUN_ID=r1_<时间戳>_<pid>`，PBS 作业名
+  `mpD_<base>_r1`，scratch 目录/引擎日志/结果文件均自然带 `_r1`。
+- **防覆盖**：任何已存在目标都不写。repeat-owned 目标默认用下一个 id
+  （r2、r3…）；foreign/预先存在的目录默认报错，`--on-existing next` 才升级，
+  `skip` 跳过。准备阶段中断（同指纹、无 `jobs.env`）时复用原目录续交。
+- **种子**：生成器把 r0 与所有已存在 `r*` 的 `MD_SEED` 写入
+  `REPEAT_EXCLUDE_SEEDS`，`submit_system.sh` 抽新种子时去重。
+- **并发**：`--max-parallel N`（默认 0=不限）按**链**轮询 qstat；MD 失败后的
+  孤儿 H 下游不计入，避免槽位死锁；qstat 持续失败时优雅停止后续提交。
+- **汇总**：`collect_results.sh` 保留 `results/mmgbsa_summary.md` 为 r0-only，
+  新增 `results/rounds_summary.csv/.md`（`run_id`、`delta_vs_r0`）。
+  r1 的 RMSD/PSE 文件名自然带 `_r1`。r0 文件内容不变时不会重写（mtime 保留）。
+- **测试/试点**：`--override MD_TIME_NS=0.1 --override MD_TRAJ_INTERVAL_PS=10
+  --override MMGBSA_LAST_NS=0.1` 可缩短时长；scheduler walltime 用环境变量
+  `PBS_WALLTIME_*` 覆盖。正式重复不要带 override。
+- **重试/续交**：不另造机制；失败后用现有
+  `desmond-submit <conf> --from md [--force md|--restart-md]`。
 
 ---
 

@@ -123,4 +123,66 @@ rc=$?
 assert_eq 0 "$rc" "collect help exit"
 assert_contains "$help_out" "Usage: collect_results.sh" "collect help usage"
 
+# ---------------------------------------------------------------------------
+# Round-aware summaries. Adding a repeat must not rewrite the round-0 files.
+# ---------------------------------------------------------------------------
+run_collect --color=never >/dev/null
+summary_before="$(cat "$WORK/results/mmgbsa_summary.md")"
+index_before="$(cat "$WORK/results/ligand_rmsd_index.md")"
+summary_mtime="$(stat -c %Y "$WORK/results/mmgbsa_summary.md")"
+index_mtime="$(stat -c %Y "$WORK/results/ligand_rmsd_index.md")"
+
+repeat_p="$WORK/projects/p1_r1"
+mkdir -p "$repeat_p/results" "$repeat_p/analysis/rmsd"
+cat > "$repeat_p/project.resolved.conf" <<'EOF'
+export SYSTEM_NAME=p1_r1
+export REPEAT_ID=r1
+export REPEAT_OF=p1
+export MD_TIME_NS=100
+export REPEAT_SELECTION_GB=-42.1
+export REPEAT_SELECTION_CUTOFF=-40
+EOF
+printf '{"mean": -50.0, "sem": 1.0, "n": 10, "csv": ""}\n' \
+    > "$repeat_p/results/mmgbsa_summary.json"
+: > "$repeat_p/analysis/rmsd/p1_r1-out_Ligand_RMSD.png"
+
+out="$(run_collect --color=never)"
+rc=$?
+assert_eq 0 "$rc" "collect with repeat exit"
+assert_eq "$summary_before" "$(cat "$WORK/results/mmgbsa_summary.md")" \
+    "repeat does not change r0 summary"
+assert_eq "$index_before" "$(cat "$WORK/results/ligand_rmsd_index.md")" \
+    "repeat does not change r0 index"
+assert_eq "$summary_mtime" "$(stat -c %Y "$WORK/results/mmgbsa_summary.md")" \
+    "repeat preserves r0 summary mtime"
+assert_eq "$index_mtime" "$(stat -c %Y "$WORK/results/ligand_rmsd_index.md")" \
+    "repeat preserves r0 index mtime"
+assert_not_contains "$(cat "$WORK/results/mmgbsa_summary.md")" "p1_r1" \
+    "r0 summary excludes repeats"
+
+rounds_csv="$WORK/results/rounds_summary.csv"
+assert_file_exists "$rounds_csv"
+rounds="$(cat "$rounds_csv")"
+assert_contains "$rounds" "r0,p1,p1,p1," "rounds csv has r0 row"
+assert_contains "$rounds" "r1,p1,p1_r1,p1_r1," "rounds csv has r1 row"
+assert_contains "$rounds" "-7.900000" "rounds csv computes delta"
+assert_contains "$rounds" "3.162278" "rounds csv derives std from sem"
+assert_contains "$(cat "$WORK/results/rounds_summary.md")" "| p1 | r0 |" \
+    "rounds md has r0 row"
+assert_contains "$(cat "$WORK/results/rounds_summary.md")" "| p1 | r1 |" \
+    "rounds md has r1 row"
+assert_file_exists "$WORK/results/rmsd/p1_r1-out_Ligand_RMSD.png"
+
+# A repeat filter writes rounds with its r0 counterpart but keeps the r0 files.
+summary_before="$(cat "$WORK/results/mmgbsa_summary.md")"
+out="$(run_collect --color=never p1_r1)"
+rc=$?
+assert_eq 0 "$rc" "collect repeat filter exit"
+assert_eq "$summary_before" "$(cat "$WORK/results/mmgbsa_summary.md")" \
+    "repeat filter keeps r0 summary"
+assert_contains "$(cat "$rounds_csv")" "r0,p1,p1,p1," \
+    "repeat filter backfills r0 counterpart"
+assert_contains "$(cat "$rounds_csv")" "r1,p1,p1_r1,p1_r1," \
+    "repeat filter keeps r1 row"
+
 finish

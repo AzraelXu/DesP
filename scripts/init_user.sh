@@ -441,6 +441,8 @@ ALIASES=(
     "desmond-smoke=${PIPELINE_ROOT}/scripts/submit_smoke.sh"
     "desmond-submit=${PIPELINE_ROOT}/scripts/submit_system.sh"
     "desmond-batch=${PIPELINE_ROOT}/scripts/submit_batch.sh"
+    "desmond-repeat=${PIPELINE_ROOT}/scripts/submit_repeats.sh"
+    "desmond-continue=${PIPELINE_ROOT}/scripts/continue_run.sh"
     "desmond-status=${PIPELINE_ROOT}/scripts/status.sh"
     "desmond-results=${PIPELINE_ROOT}/scripts/collect_results.sh"
     "desmond-systems=${PIPELINE_ROOT}/scripts/generate_systems.sh"
@@ -527,7 +529,7 @@ if [[ "$BASHRC_OK" == "yes" ]]; then
     echo "  Updated ${BASHRC} (managed block):"
     printf "    export DESMOND_DEFAULT_WORK_ROOT='%s'  " "$SCH_WORK_ROOT"
     debug "(only when SCH_WORK_ROOT is not already set)"
-    echo "    aliases: desmond-init desmond-check desmond-smoke desmond-submit desmond-batch desmond-status desmond-results desmond-systems desmond-root"
+    echo "    aliases: desmond-init desmond-check desmond-smoke desmond-submit desmond-batch desmond-repeat desmond-continue desmond-status desmond-results desmond-systems desmond-root"
     echo "    function: desmond-use [DIR]"
     echo "  For the current shell:"
     if [[ -n "$CALLER_SCH_WORK_ROOT" && "$CALLER_SCH_WORK_ROOT" != "$SCH_WORK_ROOT" ]]; then

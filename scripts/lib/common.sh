@@ -76,13 +76,49 @@ job_slug() {
     printf '%s' "${s:0:8}"
 }
 
+# Torque displays about 15 characters of #PBS -N. Repeat jobs must keep the
+# round suffix (r1, r2, ...) visible, so the slug is shortened to fit:
+#   <prefix>_<base>_<repeat>, total <= 15 characters.
 pbs_job_name() {
-    printf '%s_%s' "$1" "$(job_slug "$2")"
+    local prefix="$1"
+    local name="$2"
+    if [[ -z "${REPEAT_ID:-}" ]]; then
+        printf '%s_%s' "$prefix" "$(job_slug "$name")"
+        return 0
+    fi
+    local base="${REPEAT_OF:-$name}"
+    local budget=$((15 - ${#prefix} - ${#REPEAT_ID} - 2))
+    (( budget < 1 )) && budget=1
+    local slug="${base//[^A-Za-z0-9_]/_}"
+    slug="${slug:0:budget}"
+    printf '%s_%s_%s' "$prefix" "$slug" "$REPEAT_ID"
 }
 
 # ---------------------------------------------------------------------------
 # Configuration loading
 # ---------------------------------------------------------------------------
+# Repeat provenance variables are only valid when the selected system config
+# sets them. Clear inherited environment values so an exported REPEAT_ID can
+# never leak into a round-0 submission.
+REPEAT_VARS=(
+    REPEAT_ID REPEAT_OF REPEAT_START_FROM
+    REPEAT_SOURCE_PROJECT REPEAT_SOURCE_MIN_CMS REPEAT_SOURCE_MIN_CMS_SHA256
+    REPEAT_SOURCE_SEED REPEAT_SOURCE_SIGNATURE
+    REPEAT_SELECTION_GB REPEAT_SELECTION_CUTOFF REPEAT_EXCLUDE_SEEDS
+)
+
+CONTINUATION_VARS=(
+    CONTINUATION_ID CONTINUATION_OF CONTINUATION_BASE CONTINUATION_INDEX
+    PROJECT_ID MD_INPUT_CMS
+)
+
+_clear_optional_vars() {
+    local v
+    for v in "${REPEAT_VARS[@]}" "${CONTINUATION_VARS[@]}"; do
+        unset "$v"
+    done
+}
+
 load_system_conf() {
     local sysconf="$1"
     [[ -f "$sysconf" ]] || die "system config not found: $sysconf"
@@ -92,7 +128,8 @@ load_system_conf() {
 
     # config.sh uses ${VAR:-default}, so environment overrides are honoured.
     source "${PIPELINE_ROOT}/config.sh"
-    # Per-system overrides.
+    # Per-system overrides; repeat metadata must come from this file only.
+    _clear_optional_vars
     source "$SYSTEM_CONF"
 
     : "${SYSTEM_NAME:?SYSTEM_NAME is required in ${SYSTEM_CONF}}"
@@ -101,18 +138,28 @@ load_system_conf() {
         die "SYSTEM_NAME must start with a letter/digit and contain only [A-Za-z0-9_.-]: ${SYSTEM_NAME}"
     fi
 
+    # Repeat metadata: either a complete repeat identity or nothing.
+    local v
+    for v in "${REPEAT_VARS[@]}"; do
+        [[ -n "${!v:-}" ]] || printf -v "$v" '%s' ""
+        export "$v"
+    done
+    if [[ -n "$REPEAT_ID" ]]; then
+        [[ "$REPEAT_ID" =~ ^r[1-9][0-9]{0,5}$ ]] \
+            || die "REPEAT_ID must look like r1, r2, ... (got: ${REPEAT_ID})"
+        [[ -n "$REPEAT_OF" ]] \
+            || die "REPEAT_OF is required when REPEAT_ID is set"
+        [[ "$REPEAT_OF" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] \
+            || die "REPEAT_OF must be a valid SYSTEM_NAME (got: ${REPEAT_OF})"
+        [[ -z "$REPEAT_START_FROM" || "$REPEAT_START_FROM" == "md" ]] \
+            || die "REPEAT_START_FROM must be md or empty (got: ${REPEAT_START_FROM})"
+    else
+        [[ -z "$REPEAT_OF" && -z "$REPEAT_START_FROM" ]] \
+            || die "REPEAT_OF/REPEAT_START_FROM require REPEAT_ID"
+    fi
+
     INPUT_STRUCTURE="$(resolve_path "${INPUT_STRUCTURE:-}" "$SYSTEM_CONF_DIR")"
     PREPARED_STRUCTURE="$(resolve_path "${PREPARED_STRUCTURE:-}" "$SYSTEM_CONF_DIR")"
-
-    if [[ -n "$PREPARED_STRUCTURE" ]]; then
-        require_file "$PREPARED_STRUCTURE" "PREPARED_STRUCTURE"
-    fi
-    if [[ -n "$INPUT_STRUCTURE" ]]; then
-        require_file "$INPUT_STRUCTURE" "INPUT_STRUCTURE"
-    fi
-    if [[ -z "$PREPARED_STRUCTURE" && -z "$INPUT_STRUCTURE" ]]; then
-        die "Set INPUT_STRUCTURE or PREPARED_STRUCTURE in ${SYSTEM_CONF}"
-    fi
 
     : "${RECEPTOR_ASL:?RECEPTOR_ASL is required in ${SYSTEM_CONF}}"
     : "${LIGAND_ASL:?LIGAND_ASL is required in ${SYSTEM_CONF}}"
@@ -132,6 +179,35 @@ load_system_conf() {
             die "PROJECT_DIR must not contain spaces, quotes, dollar signs, backticks, or backslashes: ${PROJECT_DIR}"
             ;;
     esac
+
+    for v in "${CONTINUATION_VARS[@]}"; do
+        [[ -n "${!v:-}" ]] || printf -v "$v" '%s' ""
+        export "$v"
+    done
+    if [[ -n "$MD_INPUT_CMS" ]]; then
+        MD_INPUT_CMS="$(resolve_path "$MD_INPUT_CMS" "$PROJECT_DIR")"
+    fi
+    if [[ -n "$CONTINUATION_ID" ]]; then
+        [[ "$CONTINUATION_ID" =~ ^c[1-9][0-9]{0,5}$ ]] \
+            || die "CONTINUATION_ID must look like c1, c2, ..."
+        [[ -n "$CONTINUATION_OF" && -n "$CONTINUATION_BASE" ]] \
+            || die "continuation metadata is incomplete"
+        [[ "$CONTINUATION_INDEX" =~ ^[1-9][0-9]{0,5}$ ]] \
+            || die "CONTINUATION_INDEX must be a positive integer"
+        [[ -f "$MD_INPUT_CMS" ]] \
+            || die "continuation MD input CMS not found: ${MD_INPUT_CMS}"
+    else
+        if [[ -n "$PREPARED_STRUCTURE" ]]; then
+            require_file "$PREPARED_STRUCTURE" "PREPARED_STRUCTURE"
+        fi
+        if [[ -n "$INPUT_STRUCTURE" ]]; then
+            require_file "$INPUT_STRUCTURE" "INPUT_STRUCTURE"
+        fi
+        if [[ -z "$PREPARED_STRUCTURE" && -z "$INPUT_STRUCTURE" ]]; then
+            die "Set INPUT_STRUCTURE or PREPARED_STRUCTURE in ${SYSTEM_CONF}"
+        fi
+    fi
+
     case "$PIPELINE_ROOT" in
         *' '*|*$'\t'*|*'"'*|*'$'*|*'`'*|*'\'*)
             die "PIPELINE_ROOT must not contain spaces, quotes, dollar signs, backticks, or backslashes: ${PIPELINE_ROOT}"
@@ -291,6 +367,18 @@ freeze_config() {
                 printf 'export %s=%q\n' "$v" "${!v}"
             fi
         done
+        # Repeat metadata is written only when present so round-0 frozen
+        # configs stay byte-for-byte compatible with older releases.
+        for v in "${REPEAT_VARS[@]}"; do
+            if declare -p "$v" >/dev/null 2>&1 && [[ -n "${!v:-}" ]]; then
+                printf 'export %s=%q\n' "$v" "${!v}"
+            fi
+        done
+        for v in "${CONTINUATION_VARS[@]}"; do
+            if declare -p "$v" >/dev/null 2>&1 && [[ -n "${!v:-}" ]]; then
+                printf 'export %s=%q\n' "$v" "${!v}"
+            fi
+        done
     } > "$tmp"
 
     mv "$tmp" "$out"
@@ -299,6 +387,7 @@ freeze_config() {
 
 compute_signature() {
     local src="${PREPARED_STRUCTURE:-$INPUT_STRUCTURE}"
+    [[ -n "$src" ]] || src="${MD_INPUT_CMS:-}"
     {
         sha256sum "$src" | awk '{print "input_sha256 " $1}'
         printf 'system %s\n' "$SYSTEM_NAME"

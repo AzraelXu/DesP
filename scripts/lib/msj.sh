@@ -299,3 +299,25 @@ simulate {
 }
 MSJEOF
 }
+
+# Continuation starts from an already equilibrated production frame. Running
+# the low-temperature restrained relaxation chain again would not be a direct
+# continuation, so invoke only the production cfg (with new velocities).
+write_continue_msj() {
+    local file="$1"
+    local cfg_basename="$2"
+    cat > "$file" <<MSJEOF
+# Direct continuation segment: no repeated minimization/relaxation stages.
+task {
+   task = "desmond:auto"
+   set_family = { desmond = { checkpt.write_last_step = true } }
+}
+
+simulate {
+   cfg_file = "${cfg_basename}"
+   jobname  = "\$MASTERJOBNAME"
+   dir      = "."
+   compress = ""
+}
+MSJEOF
+}

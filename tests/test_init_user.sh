@@ -23,6 +23,7 @@ assert_not_contains "$bashrc" "export SCH_WORK_ROOT='" "bashrc does not export S
 assert_contains "$bashrc" "desmond-use()" "bashrc desmond-use function"
 assert_contains "$bashrc" "alias desmond-init=$REPO_ROOT/scripts/init_user.sh" "bashrc init alias"
 assert_contains "$bashrc" "alias desmond-status=$REPO_ROOT/scripts/status.sh" "bashrc status alias"
+assert_contains "$bashrc" "alias desmond-repeat=$REPO_ROOT/scripts/submit_repeats.sh" "bashrc repeat alias"
 bash -n "$h1/.bashrc"
 assert_eq 0 "$?" "managed block syntax"
 

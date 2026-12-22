@@ -4,7 +4,7 @@ set -uo pipefail
 source "$(dirname "$0")/lib/testlib.sh"
 new_sandbox
 
-wrappers="desmond-init desmond-check desmond-smoke desmond-submit desmond-batch desmond-status desmond-results desmond-systems desmond-root"
+wrappers="desmond-init desmond-check desmond-smoke desmond-submit desmond-batch desmond-repeat desmond-status desmond-results desmond-systems desmond-root"
 for name in $wrappers; do
     path="$REPO_ROOT/bin/$name"
     if [[ -f "$path" ]]; then pass; else fail "missing wrapper: $path"; fi
@@ -39,5 +39,9 @@ assert_eq 0 "$?" "bin/desmond-status --help"
 env -i PATH="$SANDBOX/bin:/usr/bin:/bin" HOME="$SANDBOX/home" USER=testuser \
     LC_ALL=C TZ=UTC bash "$REPO_ROOT/bin/desmond-init" --help >/dev/null 2>&1
 assert_eq 0 "$?" "bin/desmond-init --help"
+
+env -i PATH="$SANDBOX/bin:/usr/bin:/bin" HOME="$SANDBOX/home" USER=testuser \
+    LC_ALL=C TZ=UTC bash "$REPO_ROOT/bin/desmond-repeat" --help >/dev/null 2>&1
+assert_eq 0 "$?" "bin/desmond-repeat --help"
 
 finish

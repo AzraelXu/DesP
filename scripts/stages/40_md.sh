@@ -20,6 +20,9 @@ TRJ="${MD_DIR}/desmond_md_job_${P}_trj"
 ENGINE_LOG="${MD_DIR}/desmond_md_job_${P}.log"
 CKPT="${MD_DIR}/desmond_md_job_${P}-multisim_checkpoint"
 IN="${PROJECT_DIR}/desmond_min_job_${P}/desmond_min_job_${P}-out.cms"
+if [[ -n "${MD_INPUT_CMS:-}" ]]; then
+    IN="${MD_INPUT_CMS}"
+fi
 
 is_complete() {
     [[ -f "$OUT" ]] || return 1
@@ -56,7 +59,7 @@ fi
 
 rm -f "${PROJECT_DIR}/state/md.done"
 mkdir -p "$MD_DIR"
-require_file "$IN" "minimization output CMS"
+require_file "$IN" "MD input CMS"
 
 # A missing output but existing checkpoint/trajectory/tgz means a previous run
 # was interrupted. Never silently start a fresh multi-day simulation over it.
@@ -125,7 +128,11 @@ else
     CFG="${MD_DIR}/desmond_md_job_${P}.cfg"
     MSJ="${MD_DIR}/desmond_md_job_${P}.msj"
     write_md_cfg "$CFG"
-    write_md_msj "$MSJ" "$(basename "$CFG")"
+    if [[ -n "${CONTINUATION_ID:-}" ]]; then
+        write_continue_msj "$MSJ" "$(basename "$CFG")"
+    else
+        write_md_msj "$MSJ" "$(basename "$CFG")"
+    fi
 
     log INFO "starting production MD: ${MD_TIME_NS} ns at ${MD_TEMPERATURE} K"
     log INFO "trajectory interval=${MD_TRAJ_INTERVAL_PS} ps, cutoff=${MD_CUTOFF} A"

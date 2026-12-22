@@ -12,6 +12,7 @@ source "${PIPELINE_ROOT}/scripts/lib/common.sh"
 source "${PIPELINE_ROOT}/config.sh"
 source "${PIPELINE_ROOT}/scripts/lib/project_resolve.sh"
 source "${PIPELINE_ROOT}/scripts/lib/pse.sh"
+export QSTAT
 
 usage() {
     cat <<'EOF'
@@ -42,6 +43,12 @@ PSE generation needs PyMOL. Set PYMOL_BIN, or put "pymol" on PATH. If PyMOL
 is unavailable, PSE generation is skipped with a warning and the exit status
 stays 0. If one project's build fails, other projects continue and the final
 exit status is 1.
+
+Each PSE contains one frame per 10 ns of the project's requested MD time
+(round(MD_TIME_NS / 10), minimum 1, capped by the trajectory's available
+states; two or more frames include the first and last state). The duration
+comes from the project's frozen project.resolved.conf. results/pse/<P>.pse.meta
+records the frame count used to decide whether a session is up to date.
 
 Exit status: 0 success; 1 project not found or one or more PSE builds
 failed; 2 invalid arguments.
@@ -116,13 +123,20 @@ setup_schrodinger_env
 mkdir -p "${SCH_WORK_ROOT}/results"
 
 "${SCHRODINGER}/run" python3 - "${SCH_WORK_ROOT}" "$FILTER" <<'PY'
+import csv
+import filecmp
 import glob
 import json
+import math
 import os
 import shlex
 import shutil
 import sys
 from urllib.parse import quote
+
+sys.path.insert(0, os.path.join(os.environ.get("PIPELINE_ROOT", ""),
+                                "scripts", "lib"))
+import contacts as contact_store
 
 root = sys.argv[1]
 target = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -135,38 +149,106 @@ if target:
 else:
     projects = sorted(glob.glob(os.path.join(root, "projects", "*")))
 
-rows = []
+# Contact diagrams are optional: a missing, stale, or unreadable pair must
+# never prevent any of the other results below from being collected.
+try:
+    contact_store.sync_results(root, projects)
+except Exception as exc:
+    print("WARN: contact diagrams were not collected: {}".format(exc),
+          file=sys.stderr)
+
+FROZEN_KEYS = (
+    "SYSTEM_NAME", "REPEAT_ID", "REPEAT_OF", "MD_TIME_NS",
+    "REPEAT_SELECTION_GB", "REPEAT_SELECTION_CUTOFF",
+)
+selected_records = []
 ligand_plots = []
 copied = {}
 
 
-def read_system_name(pdir):
-    """Read the last SYSTEM_NAME assignment without executing the file."""
+def read_frozen_vars(pdir, names):
+    """Read export VAR=value lines without executing the file."""
+    values = {name: "" for name in names}
     path = os.path.join(pdir, "project.resolved.conf")
-    name = ""
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                line = line.strip()
-                if line.startswith("export "):
-                    line = line[len("export "):].strip()
-                if not line.startswith("SYSTEM_NAME="):
+                text = line.strip()
+                if not text or text.startswith("#"):
                     continue
-                value = line.split("=", 1)[1]
+                if text.startswith("export "):
+                    text = text[len("export "):].strip()
+                if "=" not in text:
+                    continue
+                key, raw = text.split("=", 1)
+                key = key.strip()
+                if key not in names:
+                    continue
                 try:
-                    parts = shlex.split(value, comments=True)
+                    parts = shlex.split(raw, comments=False)
                 except ValueError:
                     parts = []
-                if parts:
-                    name = parts[0]
+                values[key] = " ".join(parts) if parts else ""
     except OSError:
         pass
-    return name or os.path.basename(pdir.rstrip(os.sep))
+    return values
 
 
-def copy_ligand_plot(pdir):
+def finite_number(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def build_record(pdir):
+    if not os.path.isdir(pdir):
+        return None
+    frozen = read_frozen_vars(pdir, FROZEN_KEYS)
+    system_name = frozen.get("SYSTEM_NAME", "") or os.path.basename(pdir)
+    repeat_id = frozen.get("REPEAT_ID", "")
+    repeat_of = frozen.get("REPEAT_OF", "")
+    summary = os.path.join(pdir, "results", "mmgbsa_summary.json")
+    record = {
+        "pdir": pdir,
+        "project": os.path.basename(pdir.rstrip(os.sep)),
+        "system": system_name,
+        "run_id": repeat_id or "r0",
+        "compound": repeat_of if repeat_id else system_name,
+        "mean": None, "sem": None, "n": None, "std": None,
+        "min": None, "max": None, "csv": "", "valid": False,
+        "md_time_ns": frozen.get("MD_TIME_NS", ""),
+        "selection_gb": frozen.get("REPEAT_SELECTION_GB", ""),
+        "selection_cutoff": frozen.get("REPEAT_SELECTION_CUTOFF", ""),
+        "source_summary": summary,
+    }
+    if os.path.isfile(summary):
+        try:
+            with open(summary) as fh:
+                data = json.load(fh)
+            record.update({
+                "mean": finite_number(data.get("mean")),
+                "sem": finite_number(data.get("sem")),
+                "std": finite_number(data.get("std")),
+                "n": data.get("n"),
+                "min": finite_number(data.get("min")),
+                "max": finite_number(data.get("max")),
+                "csv": data.get("csv") or "",
+                "valid": True,
+            })
+            if record["std"] is None and record["sem"] is not None \
+                    and isinstance(record["n"], int) and record["n"] > 0:
+                record["std"] = record["sem"] * math.sqrt(record["n"])
+        except Exception as exc:
+            print("WARN: cannot read {}: {}".format(summary, exc), file=sys.stderr)
+    return record
+
+
+def copy_ligand_plot(record):
     """Copy only <P>-out_Ligand_RMSD.png; the EAF variant is not copied."""
-    sysname = read_system_name(pdir)
+    pdir = record["pdir"]
+    sysname = record["system"]
     fname = "{}-out_Ligand_RMSD.png".format(sysname)
     src = os.path.join(pdir, "analysis", "rmsd", fname)
     if not os.path.isfile(src):
@@ -183,85 +265,226 @@ def copy_ligand_plot(pdir):
         print("WARN: duplicate ligand RMSD name {}: {} and {}".format(
             fname, copied[dest], pdir), file=sys.stderr)
     if os.path.realpath(src) != os.path.realpath(dest):
-        shutil.copy2(src, dest)
+        if not (os.path.isfile(dest) and filecmp.cmp(src, dest, shallow=False)):
+            shutil.copy2(src, dest)
     copied[dest] = pdir
     return dest
 
 
-for pdir in projects:
-    if not os.path.isdir(pdir):
-        continue
-    name = os.path.basename(pdir)
-    summary = os.path.join(pdir, "results", "mmgbsa_summary.json")
-    if os.path.isfile(summary):
-        try:
-            with open(summary) as fh:
-                data = json.load(fh)
-            rows.append({
-                "name": name,
-                "mean": data.get("mean"),
-                "sem": data.get("sem"),
-                "n": data.get("n"),
-                "csv": data.get("csv"),
-            })
-        except Exception as exc:
-            print("WARN: cannot read {}: {}".format(summary, exc), file=sys.stderr)
-
-    dest = copy_ligand_plot(pdir)
-    if dest:
-        ligand_plots.append((name, dest))
-
-
-def source_ref(csv_path, results_dir, root):
+def source_ref(path, results_dir, root):
     """Return a portable link target; use basename for paths outside the pipeline."""
-    if not csv_path:
+    if not path:
         return ""
-    abs_csv = os.path.abspath(csv_path)
+    abs_path = os.path.abspath(path)
     root_abs = os.path.abspath(root)
     try:
-        inside = os.path.commonpath([root_abs, abs_csv]) == root_abs
+        inside = os.path.commonpath([root_abs, abs_path]) == root_abs
     except ValueError:
         inside = False
     if inside:
-        return os.path.relpath(abs_csv, results_dir)
-    return os.path.basename(csv_path)
+        return os.path.relpath(abs_path, results_dir)
+    return os.path.basename(path)
 
 
-rows.sort(key=lambda r: (r["mean"] if r["mean"] is not None else float("inf")))
+def write_if_changed(path, text):
+    """Write atomically only when the content differs (keeps mtime stable)."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            if fh.read() == text:
+                return False
+    except OSError:
+        pass
+    tmp = "{}.tmp.{}".format(path, os.getpid())
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+    return True
 
-mm_path = os.path.join(results_dir, "mmgbsa_summary.md")
-with open(mm_path, "w") as fh:
-    fh.write("# MM-GBSA summary\n\n")
+
+def fmt(value, spec="{:.2f}", missing="?"):
+    return spec.format(value) if value is not None else missing
+
+
+def csv_num(value):
+    return "" if value is None else "{:.6f}".format(value)
+
+
+def run_order(record):
+    run_id = record["run_id"]
+    if run_id == "r0":
+        return (0, 0)
+    try:
+        return (1, int(run_id[1:]))
+    except ValueError:
+        return (2, 0)
+
+
+def r0_summary_text(rows):
+    lines = ["# MM-GBSA summary", ""]
     if rows:
-        fh.write("| Rank | System | Mean dG (kcal/mol) | SEM | Frames | Source |\n")
-        fh.write("|------|--------|--------------------|-----|--------|--------|\n")
-        for i, r in enumerate(rows, 1):
-            mean = "{:.2f}".format(r["mean"]) if r["mean"] is not None else "?"
-            sem = "{:.2f}".format(r["sem"]) if r["sem"] is not None else "?"
-            rel = source_ref(r["csv"], results_dir, root)
-            fh.write("| {} | {} | **{}** | {} | {} | `{}` |\n".format(
-                i, r["name"], mean, sem, r["n"] if r["n"] is not None else "?", rel))
+        lines.append("| Rank | System | Mean dG (kcal/mol) | SEM | Frames | Source |")
+        lines.append("|------|--------|--------------------|-----|--------|--------|")
+        for index, row in enumerate(rows, 1):
+            rel = source_ref(row["csv"], results_dir, root)
+            lines.append("| {} | {} | **{}** | {} | {} | `{}` |".format(
+                index, row["project"], fmt(row["mean"]), fmt(row["sem"]),
+                row["n"] if row["n"] is not None else "?", rel))
     else:
-        fh.write("No MM-GBSA summaries found.\n")
+        lines.append("No MM-GBSA summaries found.")
+    return "\n".join(lines) + "\n"
 
-lig_path = os.path.join(results_dir, "ligand_rmsd_index.md")
-with open(lig_path, "w") as fh:
-    fh.write("# Ligand RMSD plots\n\n")
-    if ligand_plots:
-        fh.write("| System | Plot |\n")
-        fh.write("|--------|------|\n")
-        for name, dest in ligand_plots:
+
+def r0_index_text(plots):
+    lines = ["# Ligand RMSD plots", ""]
+    if plots:
+        lines.append("| System | Plot |")
+        lines.append("|--------|------|")
+        for name, dest in plots:
             rel = os.path.relpath(dest, results_dir)
             link = quote(rel, safe="/._-")
-            fh.write("| {} | [{}]({}) |\n".format(
+            lines.append("| {} | [{}]({}) |".format(
                 name, os.path.basename(dest), link))
     else:
-        fh.write("No ligand RMSD plots found.\n")
+        lines.append("No ligand RMSD plots found.")
+    return "\n".join(lines) + "\n"
 
-print("Wrote {}".format(mm_path))
-print("Wrote {}".format(lig_path))
+
+# Build a record for every project once. The selected set controls the
+# aggregates; the extra records are only used to look up round-0 counterparts
+# when the user filters to a repeat project.
+all_records = {}
+for pdir in sorted(glob.glob(os.path.join(root, "projects", "*"))):
+    record = build_record(pdir)
+    if record is not None:
+        all_records[os.path.abspath(pdir)] = record
+
+for pdir in projects:
+    if not os.path.isdir(pdir):
+        continue
+    record = all_records.get(os.path.abspath(pdir))
+    if record is None:
+        record = build_record(pdir)
+    if record is not None:
+        selected_records.append(record)
+
+target_is_repeat = False
+if target:
+    target_is_repeat = bool(read_frozen_vars(target, ("REPEAT_ID",)).get("REPEAT_ID"))
+
+for record in selected_records:
+    dest = copy_ligand_plot(record)
+    if dest and record["run_id"] == "r0":
+        ligand_plots.append((record["project"], dest))
+
+valid_records = [r for r in selected_records if r["valid"]]
+r0_rows = [r for r in valid_records if r["run_id"] == "r0"]
+r0_rows.sort(key=lambda r: (r["mean"] if r["mean"] is not None else float("inf")))
+
+mm_path = os.path.join(results_dir, "mmgbsa_summary.md")
+lig_path = os.path.join(results_dir, "ligand_rmsd_index.md")
+if target_is_repeat:
+    # A repeat filter must not rewrite the round-0 aggregate files.
+    print("Kept {} and {} (repeat filter)".format(mm_path, lig_path))
+elif target and not r0_rows:
+    print("WARN: no round-0 MM-GBSA row for {}; kept {} and {}".format(
+        target, mm_path, lig_path), file=sys.stderr)
+else:
+    mm_changed = write_if_changed(mm_path, r0_summary_text(r0_rows))
+    print("{} {}".format("Wrote" if mm_changed else "Unchanged", mm_path))
+    if target and not ligand_plots:
+        print("Kept {} (no ligand plot for {})".format(lig_path, target))
+    else:
+        lig_changed = write_if_changed(lig_path, r0_index_text(ligand_plots))
+        print("{} {}".format("Wrote" if lig_changed else "Unchanged", lig_path))
+
+# Cross-round comparison. A repeat filter pulls in its round-0 counterpart
+# (read-only) so delta_vs_r0 can still be computed.
+rounds_rows = list(valid_records)
+if target_is_repeat:
+    present = {(r["run_id"], r["compound"]) for r in rounds_rows}
+    for record in list(rounds_rows):
+        if record["run_id"] == "r0":
+            continue
+        key = ("r0", record["compound"])
+        if key in present:
+            continue
+        counterpart = None
+        for candidate in all_records.values():
+            if candidate["valid"] and candidate["run_id"] == "r0" \
+                    and candidate["system"] == record["compound"]:
+                counterpart = candidate
+                break
+        if counterpart is None:
+            print("WARN: no round-0 summary for {}; delta unavailable".format(
+                record["compound"]), file=sys.stderr)
+            continue
+        rounds_rows.append(counterpart)
+        present.add(key)
+
+if any(r["run_id"] != "r0" for r in rounds_rows):
+    rounds_rows.sort(key=lambda r: (r["compound"], run_order(r), r["system"]))
+    r0_by_compound = {}
+    for record in rounds_rows:
+        if record["run_id"] == "r0" and record["mean"] is not None:
+            r0_by_compound[record["compound"]] = record["mean"]
+
+    def delta_for(record):
+        if record["run_id"] == "r0" or record["mean"] is None:
+            return None
+        base = r0_by_compound.get(record["compound"])
+        return None if base is None else record["mean"] - base
+
+    rounds_md = os.path.join(results_dir, "rounds_summary.md")
+    lines = ["# MM-GBSA by round", ""]
+    lines.append("| Compound | Run | System | Mean dG (kcal/mol) | SEM | Frames | Delta vs r0 | Source |")
+    lines.append("|----------|-----|--------|--------------------|-----|--------|-------------|--------|")
+    for record in rounds_rows:
+        delta = delta_for(record)
+        delta_text = "-" if record["run_id"] == "r0" else (
+            "?" if delta is None else "{:+.2f}".format(delta))
+        rel = source_ref(record["csv"], results_dir, root)
+        lines.append("| {} | {} | {} | **{}** | {} | {} | {} | `{}` |".format(
+            record["compound"], record["run_id"], record["system"],
+            fmt(record["mean"]), fmt(record["sem"]),
+            record["n"] if record["n"] is not None else "?", delta_text, rel))
+    lines.append("")
+    lines.append("Delta = mean(rN) - mean(r0); negative means the repeat binds more "
+                 "strongly. Durations may differ; compare MD_TIME_NS before drawing "
+                 "scientific conclusions.")
+    changed = write_if_changed(rounds_md, "\n".join(lines) + "\n")
+    print("{} {}".format("Wrote" if changed else "Unchanged", rounds_md))
+
+    rounds_csv = os.path.join(results_dir, "rounds_summary.csv")
+    try:
+        with open(rounds_csv + ".tmp.{}".format(os.getpid()), "w",
+                  encoding="utf-8", newline="") as fh:
+            writer = csv.writer(fh, lineterminator="\n")
+            writer.writerow([
+                "run_id", "compound", "system", "project", "mean_kcal_mol",
+                "sem", "n_frames", "std", "min", "max", "md_time_ns",
+                "selection_gb_kcal_mol", "selection_cutoff_kcal_mol",
+                "delta_vs_r0", "source_summary", "source_csv",
+            ])
+            for record in rounds_rows:
+                writer.writerow([
+                    record["run_id"], record["compound"], record["system"],
+                    record["project"], csv_num(record["mean"]),
+                    csv_num(record["sem"]),
+                    record["n"] if record["n"] is not None else "",
+                    csv_num(record["std"]), csv_num(record["min"]),
+                    csv_num(record["max"]), record["md_time_ns"],
+                    record["selection_gb"], record["selection_cutoff"],
+                    csv_num(delta_for(record)),
+                    source_ref(record["source_summary"], results_dir, root),
+                    source_ref(record["csv"], results_dir, root),
+                ])
+        os.replace(rounds_csv + ".tmp.{}".format(os.getpid()), rounds_csv)
+        print("Wrote {}".format(rounds_csv))
+    except OSError as exc:
+        print("WARN: cannot write {}: {}".format(rounds_csv, exc), file=sys.stderr)
+
 print("MM-GBSA systems: {}  ligand plots: {}  copied: {}".format(
-    len(rows), len(ligand_plots), len(ligand_plots)))
+    len(valid_records), len(ligand_plots), len(ligand_plots)))
 PY
 
 PSE_RC=0

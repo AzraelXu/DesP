@@ -41,6 +41,10 @@ load_frozen() {
     F_MD_TIME_PS=""
     F_RUN_ANALYSIS=""
     F_RUN_MMGBSA=""
+    F_REPEAT_ID=""
+    F_REPEAT_OF=""
+    F_REPEAT_START_FROM=""
+    F_CONTINUATION_ID=""
     F_FORCE_STAGES=""
     F_PBS_WALLTIME_PREP=""
     F_PBS_WALLTIME_MIN=""
@@ -52,6 +56,7 @@ load_frozen() {
             set +u
             source "$1" >/dev/null 2>&1 || exit 1
             for v in SYSTEM_NAME MD_TIME_NS MD_TIME_PS RUN_ANALYSIS RUN_MMGBSA \
+                     REPEAT_ID REPEAT_OF REPEAT_START_FROM CONTINUATION_ID \
                      FORCE_STAGES PBS_WALLTIME_PREP PBS_WALLTIME_MIN PBS_WALLTIME_MD \
                      PBS_WALLTIME_ANALYSIS PBS_WALLTIME_MMGBSA; do
                 printf "F_%s=%q\n" "$v" "${!v}"
@@ -127,10 +132,38 @@ stage_upstreams() {
 
 stage_disabled() {
     case "$1" in
+        prepwizard|setup|min)
+            # A repeat that starts from the round-0 minimized CMS never runs
+            # these stages. Marking them disabled keeps status at 3/3
+            # (md/analysis/mmgbsa) instead of waiting on prepwizard forever.
+            [[ -n "${F_REPEAT_ID:-}" && "${F_REPEAT_START_FROM:-}" == "md" ]] \
+                || [[ -n "${F_CONTINUATION_ID:-}" ]]
+            ;;
         analysis) [[ "${F_RUN_ANALYSIS:-yes}" == "no" ]] ;;
         mmgbsa) [[ "${F_RUN_MMGBSA:-yes}" == "no" ]] ;;
         *) return 1 ;;
     esac
+}
+
+contacts_status_warning() {
+    local pdir="$1"
+    local state="$pdir/analysis/contacts/state.json"
+    [[ -f "$state" ]] || return 0
+    local status reason expected actual
+    status="$(sed -n 's/^  "status": "\([^"]*\)".*/\1/p' "$state" | head -1)"
+    if [[ "$status" == "failed" ]]; then
+        reason="$(sed -n 's/^  "reason": "\(.*\)".*/\1/p' "$state" | head -1)"
+        printf '%s\n' "${reason:-generation failed; other results are unaffected}"
+        return 0
+    fi
+    [[ "$status" == "ok" ]] || return 0
+    expected="$(sed -n 's/^  "eaf_sha256": "\([0-9a-f]*\)".*/\1/p' "$state" | head -1)"
+    actual="$(sha256sum "$pdir/analysis/rmsd/${F_SYSTEM_NAME}-out.eaf" 2>/dev/null | awk '{print $1}')"
+    if [[ -z "$actual" ]]; then
+        printf 'analysis EAF is missing\n'
+    elif [[ -n "$expected" && "$expected" != "$actual" ]]; then
+        printf 'diagrams are older than the current analysis EAF\n'
+    fi
 }
 
 qstat_parse_field() {

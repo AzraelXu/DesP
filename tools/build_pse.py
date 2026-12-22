@@ -3,11 +3,15 @@
 
 This script is executed by PyMOL itself, not by the pipeline Python:
 
-    pymol -cq -d '<driver>' -- tools/build_pse.py CMS TRJ_DIR OUT_PSE
+    pymol -cq -d '<driver>' -- tools/build_pse.py CMS TRJ_DIR OUT_PSE [FRAMES]
 
-The driver in scripts/lib/pse.sh forwards the three paths through sys.argv.
-PyMOL exits 0 even when Python raises, so the caller only trusts the final
-"PSE_OK states=N atoms=M" line together with a non-empty output file.
+The driver in scripts/lib/pse.sh forwards the paths through sys.argv. FRAMES
+is optional: when positive and smaller than the number of loaded trajectory
+states, the session keeps exactly FRAMES states sampled evenly across the
+trajectory (both endpoints included when FRAMES >= 2). Zero or omitted keeps
+every state. PyMOL exits 0 even when Python raises, so the caller only trusts
+the final "PSE_OK states=N atoms=M" line together with a non-empty output
+file.
 """
 
 import os
@@ -44,21 +48,66 @@ def validate_inputs(cms: str, trj_dir: str, out_pse: str) -> None:
         fail("output directory not found: {}".format(out_dir))
 
 
-def build_session(cms: str, trj_dir: str, out_pse: str) -> None:
+def sampled_state_indices(loaded: int, frames: int) -> List[int]:
+    """Return the 1-based states to keep, or an empty list to keep all.
+
+    The selection is evenly spaced and includes both endpoints when at least
+    two frames are requested. Integer arithmetic keeps the result independent
+    of floating-point rounding.
+    """
+    if frames <= 0 or frames >= loaded:
+        return []
+    if frames == 1:
+        return [1]
+    last = loaded - 1
+    denominator = frames - 1
+    indices = [
+        1 + (2 * i * last + denominator) // (2 * denominator)
+        for i in range(frames)
+    ]
+    if (len(indices) != frames or indices[0] != 1 or indices[-1] != loaded
+            or any(a >= b for a, b in zip(indices, indices[1:]))):
+        raise ValueError("invalid state sampling: {}".format(indices))
+    return indices
+
+
+def resample_object(obj: str, indices: List[int]) -> int:
+    """Replace obj with a new object holding only the requested states."""
+    sampled = "{}_sampled".format(obj)
+    for position, source_state in enumerate(indices):
+        target_state = 1 if position == 0 else -1
+        cmd.create(sampled, obj, source_state=source_state,
+                   target_state=target_state)
+    cmd.delete(obj)
+    cmd.set_name(sampled, obj)
+    return int(cmd.count_states(obj))
+
+
+def build_session(cms: str, trj_dir: str, out_pse: str,
+                  frames: int = 0) -> None:
     """Load the aligned structure and trajectory and save a PSE session."""
     validate_inputs(cms, trj_dir, out_pse)
     obj = "complex"
-    states = 0
     atoms = 0
     try:
         cmd.load(cms, obj)
         # PyMOL does not auto-detect a DTR directory; the format is required.
         cmd.load_traj(trj_dir, obj, format="dtr")
-        states = int(cmd.count_states(obj))
+        loaded_states = int(cmd.count_states(obj))
         atoms = int(cmd.count_atoms(obj))
-        if atoms <= 0 or states < 2:
+        if atoms <= 0 or loaded_states < 2:
             fail("trajectory did not load (states={}, atoms={})".format(
-                states, atoms))
+                loaded_states, atoms))
+
+        indices = sampled_state_indices(loaded_states, frames)
+        if indices:
+            states = resample_object(obj, indices)
+        else:
+            states = loaded_states
+        expected = min(frames, loaded_states) if frames > 0 else loaded_states
+        if states != expected:
+            fail("state sampling failed (states={}, expected={})".format(
+                states, expected))
 
         # Cosmetic settings are best effort; never fail a valid session for them.
         try:
@@ -82,10 +131,24 @@ def build_session(cms: str, trj_dir: str, out_pse: str) -> None:
     print("PSE_OK states={} atoms={}".format(states, atoms), flush=True)
 
 
+def parse_frames(argv: List[str]) -> int:
+    """Parse the optional FRAMES argument; 0 or omitted means no sampling."""
+    if len(argv) not in (3, 4):
+        fail("usage: build_pse.py CMS TRJ_DIR OUT_PSE [FRAMES]", 2)
+    if len(argv) == 3:
+        return 0
+    try:
+        frames = int(argv[3])
+    except ValueError:
+        fail("invalid frame count: {!r}".format(argv[3]), 2)
+    if frames < 0:
+        fail("frame count must not be negative: {}".format(frames), 2)
+    return frames
+
+
 def main(argv: List[str]) -> None:
-    if len(argv) != 3:
-        fail("usage: build_pse.py CMS TRJ_DIR OUT_PSE", 2)
-    build_session(argv[0], argv[1], argv[2])
+    frames = parse_frames(argv)
+    build_session(argv[0], argv[1], argv[2], frames)
 
 
 if __name__ == "__main__":

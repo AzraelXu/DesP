@@ -440,6 +440,30 @@ assert_eq 0 "$rc" "status marker selection exit"
 assert_contains "$out" "Project : p" "status marker selects work root"
 
 # ---------------------------------------------------------------------------
+# md-start repeat: prepwizard/setup/min were reused from round 0 and must not
+# keep the project at "prepwizard pending".
+# ---------------------------------------------------------------------------
+reset_status_state
+work14="$SANDBOX/work14"
+rp="$work14/projects/rep"
+make_project "$rp" rep
+cat >> "$rp/project.resolved.conf" <<'EOF'
+export REPEAT_ID=r1
+export REPEAT_OF=base
+export REPEAT_START_FROM=md
+EOF
+run_id="r1_20260101_000000_123"
+write_jobs_env "$rp" "$run_id" "2026-01-01 00:00:00"
+for s in md analysis mmgbsa; do
+    write_done "$rp" "$s" 995 "$run_id" "2026-01-01 00:00:00" "2026-01-01 01:00:00"
+done
+out="$(run_status "$work14" rep --all)"
+assert_contains "$out" "Project : rep" "repeat status shown"
+assert_contains "$out" "Repeat  : r1 of base (start=md)" "repeat metadata shown"
+assert_contains "$out" "Step    : complete (3/3)" "md-start repeat completes 3/3"
+assert_not_contains "$out" "prepwizard pending" "repeat does not wait for prepwizard"
+
+# ---------------------------------------------------------------------------
 # Argument validation.
 # ---------------------------------------------------------------------------
 reset_status_state

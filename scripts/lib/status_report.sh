@@ -238,6 +238,9 @@ print_project() {
     else
         ui_kv "Run" "not submitted" 8
     fi
+    if [[ -n "${F_REPEAT_ID:-}" ]]; then
+        ui_kv "Repeat" "${F_REPEAT_ID} of ${F_REPEAT_OF:-?} (start=${F_REPEAT_START_FROM:-prep})" 8
+    fi
 
     local stage st current
     if [[ "$PROJECT_RESULT" == "complete" ]]; then
@@ -348,6 +351,12 @@ print_project() {
                     ;;
             esac
         done
+    fi
+
+    local contacts_warning=""
+    contacts_warning="$(contacts_status_warning "$pdir" 2>/dev/null || true)"
+    if [[ -n "$contacts_warning" ]]; then
+        ui_emit_out WARN "WARNING : contact diagrams: ${contacts_warning}"
     fi
 
     print_diagnostics "$pdir"

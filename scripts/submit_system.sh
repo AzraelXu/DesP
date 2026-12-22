@@ -27,11 +27,11 @@ Options:
   --dry-run              Render PBS scripts and print qsub commands; do not submit.
                          NOTE: dry-run still freezes project.resolved.conf, copies
                          the input, and writes system.conf.snapshot/state/run.env.
-  --from STAGE           Start from prep|min|md|analysis|mmgbsa (default: prep;
+  --from STAGE           Start from prep|min|md|analysis|contacts|mmgbsa (default: prep;
                          prepwizard/setup are accepted as aliases for prep)
   --force [STAGE]        Rerun STAGE and downstream stages, archiving old outputs.
                          Without STAGE, rerun everything. STAGE may be prepwizard,
-                         setup, min, md, analysis, mmgbsa, or all.
+                         setup, min, md, analysis, contacts, mmgbsa, or all.
   --restart-md           EXPERIMENTAL: resume a partial MD from its multisim
                          checkpoint (implies --from md; not combinable with
                          --force). Known to fail on interrupted production
@@ -83,10 +83,13 @@ done
 [[ -z "${PBS_JOBID:-}" ]] || die "do not submit from inside a PBS job; run this on the login node"
 
 case "$FROM_STAGE" in
-    prep|min|md|analysis|mmgbsa) ;;
+    prep|min|md|analysis|contacts|mmgbsa) ;;
     prepwizard|setup) FROM_STAGE="prep" ;;
-    *) die "--from must be prep, min, md, analysis, or mmgbsa (or prepwizard/setup as aliases): ${FROM_STAGE}" ;;
+    *) die "--from must be prep, min, md, analysis, contacts, or mmgbsa (or prepwizard/setup as aliases): ${FROM_STAGE}" ;;
 esac
+
+CONTACTS_BACKFILL="no"
+[[ "$FROM_STAGE" == "contacts" ]] && CONTACTS_BACKFILL="yes"
 
 if [[ "$RESTART_MD" == "yes" ]]; then
     if [[ "$FROM_EXPLICIT" == "yes" && "$FROM_STAGE" != "md" ]]; then
@@ -154,7 +157,13 @@ MD_CKPT="${PROJECT_DIR}/desmond_md_job_${P}/desmond_md_job_${P}-multisim_checkpo
 
 case "$FROM_STAGE" in
     min) require_file "$SETUP_CMS" "setup output CMS (run --from prep first)" ;;
-    md)  require_file "$MIN_CMS" "minimization output CMS (run --from min first)" ;;
+    md)
+        if [[ -n "${CONTINUATION_ID:-}" ]]; then
+            require_file "$MD_INPUT_CMS" "continuation MD input CMS"
+        else
+            require_file "$MIN_CMS" "minimization output CMS (run --from min first)"
+        fi
+        ;;
     analysis|mmgbsa) require_file "$MD_OUT" "MD output CMS (run --from md first)" ;;
 esac
 if [[ "$RESTART_MD" == "yes" ]]; then
@@ -199,8 +208,17 @@ fi
 # ---------------------------------------------------------------------------
 # Signature, seed, and force closure
 # ---------------------------------------------------------------------------
-RUN_ID="$(date '+%Y%m%d_%H%M%S')_$$"
-SIGNATURE_NEW="$(compute_signature)"
+run_stamp="$(date '+%Y%m%d_%H%M%S')_$$"
+if [[ -n "${REPEAT_ID:-}" ]]; then
+    RUN_ID="${REPEAT_ID}_${run_stamp}"
+else
+    RUN_ID="$run_stamp"
+fi
+if [[ "$CONTACTS_BACKFILL" == "yes" ]]; then
+    SIGNATURE_NEW=""
+else
+    SIGNATURE_NEW="$(compute_signature)"
+fi
 
 old_seed=""
 old_sig=""
@@ -214,12 +232,29 @@ if [[ -n "$config_seed" ]]; then
     if [[ -n "$old_seed" && "$config_seed" != "$old_seed" ]]; then
         warn "MD_SEED changed from ${old_seed} to ${config_seed}; this affects new MD runs only"
     fi
+    if [[ -n "${REPEAT_EXCLUDE_SEEDS:-}" \
+          && ",${REPEAT_EXCLUDE_SEEDS}," == *",${config_seed},"* ]]; then
+        warn "explicit MD_SEED ${config_seed} was already used by a previous round"
+    fi
     MD_SEED="$config_seed"
 elif [[ -n "$old_seed" && "$old_seed" =~ ^[0-9]+$ ]]; then
     MD_SEED="$old_seed"
 else
-    MD_SEED="$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-    [[ "$MD_SEED" =~ ^[0-9]+$ ]] || MD_SEED=$(( (RANDOM << 15) ^ RANDOM ))
+    # Draw a fresh seed; repeat rounds exclude r0 and every existing r* seed so
+    # two independent repeats cannot silently share the same initial velocities.
+    seed_attempt=0
+    while (( seed_attempt < 20 )); do
+        seed_attempt=$((seed_attempt + 1))
+        MD_SEED="$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
+        [[ "$MD_SEED" =~ ^[0-9]+$ ]] || MD_SEED=$(( (RANDOM << 15) ^ RANDOM ))
+        if [[ -z "${REPEAT_EXCLUDE_SEEDS:-}" ]] \
+              || [[ ",${REPEAT_EXCLUDE_SEEDS}," != *",${MD_SEED},"* ]]; then
+            break
+        fi
+        if (( seed_attempt == 20 )); then
+            warn "could not draw an MD_SEED outside REPEAT_EXCLUDE_SEEDS; reusing ${MD_SEED}"
+        fi
+    done
 fi
 MIN_SEED="$MD_SEED"
 export MD_SEED MIN_SEED
@@ -232,7 +267,7 @@ allow_signature_change="no"
 if [[ "$FORCE_ALL" == "yes" || -n "$FORCE_ARG" || "$RESTART_MD" == "yes" || "$FROM_EXPLICIT" == "yes" ]]; then
     allow_signature_change="yes"
 fi
-if [[ "$any_done" == "yes" && -n "$old_sig" && "$old_sig" != "$SIGNATURE_NEW" ]]; then
+if [[ "$CONTACTS_BACKFILL" != "yes" && "$any_done" == "yes" && -n "$old_sig" && "$old_sig" != "$SIGNATURE_NEW" ]]; then
     if [[ "$allow_signature_change" != "yes" ]]; then
         die "input or parameters changed since the last run. Use --force (or an explicit --from) to acknowledge: old=${old_sig:0:12} new=${SIGNATURE_NEW:0:12}"
     fi
@@ -240,64 +275,91 @@ if [[ "$any_done" == "yes" && -n "$old_sig" && "$old_sig" != "$SIGNATURE_NEW" ]]
 fi
 
 if [[ "$FORCE_ALL" == "yes" ]]; then
-    FORCE_STAGES="prepwizard,setup,min,md,analysis,mmgbsa"
+    FORCE_STAGES="prepwizard,setup,min,md,analysis,contacts,mmgbsa"
 elif [[ -n "$FORCE_ARG" ]]; then
     case "$FORCE_ARG" in
-        all) FORCE_STAGES="prepwizard,setup,min,md,analysis,mmgbsa" ;;
-        prepwizard|prep) FORCE_STAGES="prepwizard,setup,min,md,analysis,mmgbsa" ;;
-        setup) FORCE_STAGES="setup,min,md,analysis,mmgbsa" ;;
-        min) FORCE_STAGES="min,md,analysis,mmgbsa" ;;
-        md) FORCE_STAGES="md,analysis,mmgbsa" ;;
+        all) FORCE_STAGES="prepwizard,setup,min,md,analysis,contacts,mmgbsa" ;;
+        prepwizard|prep) FORCE_STAGES="prepwizard,setup,min,md,analysis,contacts,mmgbsa" ;;
+        setup) FORCE_STAGES="setup,min,md,analysis,contacts,mmgbsa" ;;
+        min) FORCE_STAGES="min,md,analysis,contacts,mmgbsa" ;;
+        md) FORCE_STAGES="md,analysis,contacts,mmgbsa" ;;
         analysis) FORCE_STAGES="analysis" ;;
+        contacts) FORCE_STAGES="contacts" ;;
         mmgbsa) FORCE_STAGES="mmgbsa" ;;
-        *) die "--force stage must be prepwizard, setup, min, md, analysis, mmgbsa, or all" ;;
+        *) die "--force stage must be prepwizard, setup, min, md, analysis, contacts, mmgbsa, or all" ;;
     esac
 else
     FORCE_STAGES="${FORCE_STAGES:-}"
 fi
 if [[ "$RESTART_MD" == "yes" ]]; then
     # The resumed MD invalidates any previous downstream analysis.
-    FORCE_STAGES="analysis,mmgbsa"
+    FORCE_STAGES="analysis,contacts,mmgbsa"
 fi
 export FORCE_STAGES RESTART_MD RUN_ANALYSIS RUN_MMGBSA
 
 # ---------------------------------------------------------------------------
 # Input inspection and self-contained input copy
 # ---------------------------------------------------------------------------
-STRUCT="${PREPARED_STRUCTURE:-$INPUT_STRUCTURE}"
-require_file "$STRUCT" "input structure"
-struct_report="${PROJECT_DIR}/state/structure_report_input.json"
-inspect_out=""
-if ! inspect_out="$(SCH_COLOR=never "$SCHRODINGER/run" python3 "${PIPELINE_ROOT}/scripts/inspect_structure.py" \
-        --structure "$STRUCT" \
-        --receptor-asl "$RECEPTOR_ASL" \
-        --ligand-asl "$LIGAND_ASL" \
-        --align-asl "$ALIGN_ASL" \
-        --check --json-out "$struct_report" 2>&1)"; then
-    printf '%s\n' "$inspect_out"
-    die "input structure / ASL validation failed"
-fi
-printf '%s\n' "$inspect_out" | while IFS= read -r line; do
-    log INFO "  ${line}"
-done
-
-input_base="$(basename "$STRUCT")"
-input_copy="${PROJECT_DIR}/inputs/${input_base}"
-if [[ ! -f "$input_copy" ]] || ! cmp -s "$STRUCT" "$input_copy"; then
-    cp -fLp "$STRUCT" "$input_copy"
-    log OK "copied input structure to ${input_copy}"
-fi
-sha256sum "$input_copy" > "${PROJECT_DIR}/inputs/sha256.txt"
-
-if [[ -n "$PREPARED_STRUCTURE" ]]; then
-    PREPARED_STRUCTURE="$input_copy"
-    INPUT_STRUCTURE=""
+if [[ "$CONTACTS_BACKFILL" == "yes" ]]; then
+    log INFO "contacts-only backfill: reusing the existing frozen configuration"
+elif [[ -n "${CONTINUATION_ID:-}" ]]; then
+    require_file "$MD_INPUT_CMS" "continuation MD input CMS"
+    input_copy="$(readlink -f "$MD_INPUT_CMS")"
+    project_real="$(readlink -f "$PROJECT_DIR")"
+    case "$input_copy" in
+        "$project_real"/*) ;;
+        *) die "continuation MD input must be inside the new project: $MD_INPUT_CMS" ;;
+    esac
+    validate_cms "$input_copy"
+    sha256sum "$input_copy" > "${PROJECT_DIR}/inputs/sha256.txt"
+    log INFO "continuation start structure: ${input_copy}"
 else
-    INPUT_STRUCTURE="$input_copy"
-    PREPARED_STRUCTURE=""
-fi
-export INPUT_STRUCTURE PREPARED_STRUCTURE
+    STRUCT="${PREPARED_STRUCTURE:-$INPUT_STRUCTURE}"
+    require_file "$STRUCT" "input structure"
+    struct_report="${PROJECT_DIR}/state/structure_report_input.json"
+    inspect_out=""
+    if ! inspect_out="$(SCH_COLOR=never "$SCHRODINGER/run" python3 "${PIPELINE_ROOT}/scripts/inspect_structure.py" \
+            --structure "$STRUCT" \
+            --receptor-asl "$RECEPTOR_ASL" \
+            --ligand-asl "$LIGAND_ASL" \
+            --align-asl "$ALIGN_ASL" \
+            --check --json-out "$struct_report" 2>&1)"; then
+        printf '%s\n' "$inspect_out"
+        die "input structure / ASL validation failed"
+    fi
+    printf '%s\n' "$inspect_out" | while IFS= read -r line; do
+        log INFO "  ${line}"
+    done
 
+    input_base="$(basename "$STRUCT")"
+    input_copy="${PROJECT_DIR}/inputs/${input_base}"
+    if [[ ! -f "$input_copy" ]] || ! cmp -s "$STRUCT" "$input_copy"; then
+        cp -fLp "$STRUCT" "$input_copy"
+        log OK "copied input structure to ${input_copy}"
+    fi
+    sha256sum "$input_copy" > "${PROJECT_DIR}/inputs/sha256.txt"
+
+    if [[ -n "$PREPARED_STRUCTURE" ]]; then
+        PREPARED_STRUCTURE="$input_copy"
+        INPUT_STRUCTURE=""
+    else
+        INPUT_STRUCTURE="$input_copy"
+        PREPARED_STRUCTURE=""
+    fi
+    export INPUT_STRUCTURE PREPARED_STRUCTURE
+fi
+
+# Stable project identity used by result ownership; kept out of the frozen
+# configuration so older snapshots remain byte-for-byte unchanged.
+if [[ ! -s "${PROJECT_DIR}/state/project_id" ]]; then
+    if [[ -n "${PROJECT_ID:-}" ]]; then
+        printf '%s\n' "$PROJECT_ID" > "${PROJECT_DIR}/state/project_id"
+    elif [[ -r /proc/sys/kernel/random/uuid ]]; then
+        tr -d '-' < /proc/sys/kernel/random/uuid > "${PROJECT_DIR}/state/project_id"
+    fi
+fi
+
+if [[ "$CONTACTS_BACKFILL" != "yes" ]]; then
 # ---------------------------------------------------------------------------
 # Freeze configuration
 # ---------------------------------------------------------------------------
@@ -313,15 +375,28 @@ MIN_SEED=${MIN_SEED}
 SIGNATURE=${SIGNATURE}
 SUBMITTED_AT=$(_timestamp)
 EOF
+if [[ -n "${REPEAT_ID:-}" ]]; then
+    printf 'REPEAT_ID=%s\nREPEAT_OF=%s\n' "$REPEAT_ID" "$REPEAT_OF" \
+        >> "${PROJECT_DIR}/state/run.env"
+fi
+if [[ -n "${CONTINUATION_ID:-}" ]]; then
+    printf 'CONTINUATION_ID=%s\nCONTINUATION_OF=%s\n' \
+        "$CONTINUATION_ID" "$CONTINUATION_OF" >> "${PROJECT_DIR}/state/run.env"
+fi
 
 log INFO "system=${P} project=${PROJECT_DIR}"
 log INFO "run_id=${RUN_ID} md_seed=${MD_SEED} signature=${SIGNATURE:0:12}"
+if [[ -n "${REPEAT_ID:-}" ]]; then
+    log INFO "repeat=${REPEAT_ID} repeat_of=${REPEAT_OF} start=${REPEAT_START_FROM:-prep}"
+fi
 log INFO "frozen config: ${PROJECT_DIR}/project.resolved.conf"
+
+fi
 
 # ---------------------------------------------------------------------------
 # Select stages and render PBS scripts
 # ---------------------------------------------------------------------------
-STAGE_ORDER=(prep min md analysis mmgbsa)
+STAGE_ORDER=(prep min md analysis contacts mmgbsa)
 start_index=-1
 for i in "${!STAGE_ORDER[@]}"; do
     if [[ "${STAGE_ORDER[$i]}" == "$FROM_STAGE" ]]; then
@@ -332,14 +407,19 @@ done
 (( start_index >= 0 )) || die "internal error: bad --from stage"
 
 selected=()
-for ((i = start_index; i < ${#STAGE_ORDER[@]}; i++)); do
-    s="${STAGE_ORDER[$i]}"
-    case "$s" in
-        analysis) [[ "$RUN_ANALYSIS" == "yes" ]] || continue ;;
-        mmgbsa) [[ "$RUN_MMGBSA" == "yes" ]] || continue ;;
-    esac
-    selected+=("$s")
-done
+if [[ "$FROM_STAGE" == "contacts" ]]; then
+    selected=(contacts)
+else
+    for ((i = start_index; i < ${#STAGE_ORDER[@]}; i++)); do
+        s="${STAGE_ORDER[$i]}"
+        case "$s" in
+            analysis) [[ "$RUN_ANALYSIS" == "yes" ]] || continue ;;
+            contacts) [[ "$RUN_ANALYSIS" == "yes" ]] || continue ;;
+            mmgbsa) [[ "$RUN_MMGBSA" == "yes" ]] || continue ;;
+        esac
+        selected+=("$s")
+    done
+fi
 (( ${#selected[@]} > 0 )) || die "no stages selected"
 
 PBS_DIR="${PIPELINE_ROOT}/pbs"
@@ -382,6 +462,7 @@ prep_pbs=""
 min_pbs=""
 md_pbs=""
 analysis_pbs=""
+contacts_pbs=""
 mmgbsa_pbs=""
 
 for s in "${selected[@]}"; do
@@ -405,6 +486,11 @@ for s in "${selected[@]}"; do
             render_stage analysis "${PBS_DIR}/analysis.pbs.in" "mpA" \
                 "$PBS_PPN_ANALYSIS" "$PBS_WALLTIME_ANALYSIS" ""
             analysis_pbs="$LAST_PBS_SCRIPT"
+            ;;
+        contacts)
+            render_stage contacts "${PBS_DIR}/contacts.pbs.in" "mpC" \
+                "$PBS_PPN_CONTACTS" "$PBS_WALLTIME_CONTACTS" ""
+            contacts_pbs="$LAST_PBS_SCRIPT"
             ;;
         mmgbsa)
             render_stage mmgbsa "${PBS_DIR}/mmgbsa.pbs.in" "mpG" \
@@ -431,6 +517,7 @@ if [[ "$DRY_RUN" == "yes" ]]; then
             min) script="$min_pbs" ;;
             md) script="$md_pbs" ;;
             analysis) script="$analysis_pbs" ;;
+            contacts) script="$contacts_pbs" ;;
             mmgbsa) script="$mmgbsa_pbs" ;;
         esac
         header "--- ${s}: ${script}"
@@ -441,6 +528,7 @@ if [[ "$DRY_RUN" == "yes" ]]; then
     prep_label=""
     min_label=""
     md_label=""
+    analysis_label=""
     for s in "${selected[@]}"; do
         case "$s" in
             prep)
@@ -469,6 +557,14 @@ if [[ "$DRY_RUN" == "yes" ]]; then
                 else
                     echo "  ${QSUB} ${analysis_pbs}"
                 fi
+                analysis_label="<analysis_job>"
+                ;;
+            contacts)
+                if [[ -n "$analysis_label" ]]; then
+                    echo "  ${QSUB} -W depend=afterok:${analysis_label} ${contacts_pbs}"
+                else
+                    echo "  ${QSUB} ${contacts_pbs}"
+                fi
                 ;;
             mmgbsa)
                 if [[ -n "$md_label" ]]; then
@@ -491,6 +587,7 @@ prep_job=""
 min_job=""
 md_job=""
 analysis_job=""
+contacts_job=""
 mmgbsa_job=""
 LAST_JOB_ID=""
 
@@ -521,19 +618,36 @@ submit_one() {
 }
 
 write_jobs_env() {
-    if [[ -f "${PROJECT_DIR}/state/jobs.env" ]]; then
-        old_run="$(sed -n 's/^RUN_ID=//p' "${PROJECT_DIR}/state/jobs.env" | head -1 || true)"
+    local old_file="${PROJECT_DIR}/state/jobs.env"
+    local old_run="" old_prep="" old_min="" old_md="" old_analysis=""
+    local old_contacts="" old_mmgbsa="" old_contacts_run=""
+    if [[ -f "$old_file" ]]; then
+        old_run="$(sed -n 's/^RUN_ID=//p' "$old_file" | head -1 || true)"
+        old_prep="$(sed -n 's/^PREP_JOB=//p' "$old_file" | head -1 || true)"
+        old_min="$(sed -n 's/^MIN_JOB=//p' "$old_file" | head -1 || true)"
+        old_md="$(sed -n 's/^MD_JOB=//p' "$old_file" | head -1 || true)"
+        old_analysis="$(sed -n 's/^ANALYSIS_JOB=//p' "$old_file" | head -1 || true)"
+        old_contacts="$(sed -n 's/^CONTACTS_JOB=//p' "$old_file" | head -1 || true)"
+        old_mmgbsa="$(sed -n 's/^MMGBSA_JOB=//p' "$old_file" | head -1 || true)"
+        old_contacts_run="$(sed -n 's/^CONTACTS_RUN_ID=//p' "$old_file" | head -1 || true)"
         if [[ -n "$old_run" ]]; then
-            cp -f "${PROJECT_DIR}/state/jobs.env" "${PROJECT_DIR}/state/jobs.${old_run}.env"
+            cp -f "$old_file" "${PROJECT_DIR}/state/jobs.${old_run}.env"
         fi
     fi
-    cat > "${PROJECT_DIR}/state/jobs.env" <<EOF
-RUN_ID=${RUN_ID}
-PREP_JOB=${prep_job:-}
-MIN_JOB=${min_job:-}
-MD_JOB=${md_job:-}
-ANALYSIS_JOB=${analysis_job:-}
-MMGBSA_JOB=${mmgbsa_job:-}
+    local main_run="$RUN_ID" contacts_run="$old_contacts_run"
+    if [[ -z "${prep_job:-}${min_job:-}${md_job:-}${analysis_job:-}${mmgbsa_job:-}" ]]; then
+        [[ -n "$old_run" ]] && main_run="$old_run"
+    fi
+    [[ -n "${contacts_job:-}" ]] && contacts_run="$RUN_ID"
+    cat > "$old_file" <<EOF
+RUN_ID=${main_run}
+PREP_JOB=${prep_job:-$old_prep}
+MIN_JOB=${min_job:-$old_min}
+MD_JOB=${md_job:-$old_md}
+ANALYSIS_JOB=${analysis_job:-$old_analysis}
+CONTACTS_JOB=${contacts_job:-$old_contacts}
+CONTACTS_RUN_ID=${contacts_run}
+MMGBSA_JOB=${mmgbsa_job:-$old_mmgbsa}
 SUBMITTED_AT=$(_timestamp)
 EOF
 }
@@ -560,6 +674,11 @@ for s in "${selected[@]}"; do
             submit_one analysis "$analysis_pbs" "$dep" || { submit_failed="yes"; break; }
             analysis_job="$LAST_JOB_ID"
             ;;
+        contacts)
+            dep="$analysis_job"
+            submit_one contacts "$contacts_pbs" "$dep" || { submit_failed="yes"; break; }
+            contacts_job="$LAST_JOB_ID"
+            ;;
         mmgbsa)
             dep="$md_job"
             submit_one mmgbsa "$mmgbsa_pbs" "$dep" || { submit_failed="yes"; break; }
@@ -576,6 +695,7 @@ if [[ "$submit_failed" == "yes" ]]; then
     if [[ -n "$min_job" ]]; then ids+=("$min_job"); fi
     if [[ -n "$md_job" ]]; then ids+=("$md_job"); fi
     if [[ -n "$analysis_job" ]]; then ids+=("$analysis_job"); fi
+    if [[ -n "$contacts_job" ]]; then ids+=("$contacts_job"); fi
     if [[ -n "$mmgbsa_job" ]]; then ids+=("$mmgbsa_job"); fi
     die "submission chain incomplete. Already submitted job IDs: ${ids[*]:-none}. Cancel them with: $QDEL ${ids[*]:-}"
 fi
@@ -588,6 +708,7 @@ if [[ -n "$prep_job" ]]; then printf '  %-10s %-14s %s\n' "prep" "$prep_job" "${
 if [[ -n "$min_job" ]]; then printf '  %-10s %-14s %s\n' "min" "$min_job" "${PROJECT_DIR}/logs/pbs/min.${RUN_ID}.out"; fi
 if [[ -n "$md_job" ]]; then printf '  %-10s %-14s %s\n' "md" "$md_job" "${PROJECT_DIR}/logs/pbs/md.${RUN_ID}.out"; fi
 if [[ -n "$analysis_job" ]]; then printf '  %-10s %-14s %s\n' "analysis" "$analysis_job" "${PROJECT_DIR}/logs/pbs/analysis.${RUN_ID}.out"; fi
+if [[ -n "$contacts_job" ]]; then printf '  %-10s %-14s %s\n' "contacts" "$contacts_job" "${PROJECT_DIR}/logs/pbs/contacts.${RUN_ID}.out"; fi
 if [[ -n "$mmgbsa_job" ]]; then printf '  %-10s %-14s %s\n' "mmgbsa" "$mmgbsa_job" "${PROJECT_DIR}/logs/pbs/mmgbsa.${RUN_ID}.out"; fi
 echo
 next_steps ok \

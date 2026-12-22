@@ -26,6 +26,9 @@ case "$(basename "$script")" in
         ;;
     inspect_structure.py)
         ;;
+    validate_contacts_input.py)
+        exit 0
+        ;;
     *)
         echo "fake run: unsupported script: $script" >&2
         exit 2

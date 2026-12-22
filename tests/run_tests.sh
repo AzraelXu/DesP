@@ -14,7 +14,7 @@ for f in config.sh scripts/lib/common.sh scripts/lib/bashrc.sh \
          scripts/lib/status_state.sh scripts/lib/status_report.sh \
          scripts/lib/status_reported.sh \
          scripts/init_user.sh scripts/check_env.sh scripts/submit_smoke.sh \
-         scripts/submit_system.sh scripts/submit_batch.sh \
+         scripts/submit_system.sh scripts/submit_batch.sh scripts/submit_repeats.sh \
          scripts/status.sh scripts/collect_results.sh scripts/generate_systems.sh \
          tests/fixtures/fake_schrodinger/run; do
     if bash -n "$f"; then
@@ -31,6 +31,7 @@ if command -v python3 >/dev/null 2>&1; then
     if python3 -c 'import ast,sys; [ast.parse(open(p, encoding="utf-8").read(), filename=p) for p in sys.argv[1:]]' \
             scripts/sch_ui.py \
             scripts/generate_systems.py scripts/system_generation.py \
+            scripts/repeat_selection.py scripts/submit_repeats.py \
             scripts/inspect_structure.py tools/build_pse.py \
             tests/fixtures/make_structure_report.py; then
         printf '  OK   python scripts\n'

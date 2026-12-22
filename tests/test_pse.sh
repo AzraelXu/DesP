@@ -20,26 +20,79 @@ ok() { :; }
 warn() { WARN_LOG+="$*"$'\n'; }
 error() { ERR_LOG+="$*"$'\n'; }
 
+# ---------------------------------------------------------------------------
+# pse_target_frames: frames = round(MD_TIME_NS / 10), with MD_TIME_PS fallback.
+# ---------------------------------------------------------------------------
+FR="$SANDBOX/frames"
+mkdir -p "$FR"
+frames_conf() {
+    local ns="${1:-}"
+    local ps="${2:-}"
+    : > "$FR/project.resolved.conf"
+    [[ -n "$ns" ]] && printf 'export MD_TIME_NS=%q\n' "$ns" >> "$FR/project.resolved.conf"
+    [[ -n "$ps" ]] && printf 'export MD_TIME_PS=%q\n' "$ps" >> "$FR/project.resolved.conf"
+}
+frame_count() { pse_target_frames "$FR"; }
+
+frames_conf 300 300000.0
+assert_eq 30 "$(frame_count)" "frames for 300 ns"
+frames_conf 295 295000.0
+assert_eq 30 "$(frame_count)" "frames round half up for 295 ns"
+frames_conf 305 305000.0
+assert_eq 31 "$(frame_count)" "frames round half up for 305 ns"
+frames_conf 15 15000.0
+assert_eq 2 "$(frame_count)" "frames for 15 ns"
+frames_conf 4 4000.0
+assert_eq 1 "$(frame_count)" "minimum one frame"
+frames_conf "" 300000.0
+assert_eq 30 "$(frame_count)" "frames fall back to MD_TIME_PS"
+for bad in abc 300ns NaN Inf -5 0 " 300"; do
+    frames_conf "$bad" 300000.0
+    assert_eq 30 "$(frame_count)" "PS fallback for invalid MD_TIME_NS [$bad]"
+done
+frames_conf "" ""
+frames_out="$(frame_count 2>/dev/null)"
+rc=$?
+assert_eq 1 "$rc" "missing duration exit"
+assert_eq "" "$frames_out" "missing duration prints nothing"
+
+# Exported caller values must not masquerade as a frozen duration.
+export MD_TIME_NS=300 MD_TIME_PS=300000.0
+frames_out="$(frame_count 2>/dev/null)"
+rc=$?
+assert_eq 1 "$rc" "caller MD time does not leak into an empty conf"
+assert_eq "" "$frames_out" "caller MD time prints nothing"
+unset MD_TIME_NS MD_TIME_PS
+
 PYMOL_LOG="$SANDBOX/pymol.log"
 : > "$PYMOL_LOG"
 cat > "$SANDBOX/fake-pymol" <<'EOF'
 #!/bin/bash
-# Fake PyMOL: writes the last argument as a session and reports PSE_OK.
-out="${!#}"
-trj="${@: -2:1}"
-cms="${@: -3:1}"
+# Fake PyMOL: args after "--" are TOOL CMS TRJ OUT [FRAMES].
 printf '%s\n' "$*" >> "${FAKE_PYMOL_LOG:-/dev/null}"
 if [[ -n "${FAKE_PYMOL_FAIL_MATCH:-}" && "$*" == *"$FAKE_PYMOL_FAIL_MATCH"* ]]; then
     printf 'fake pymol: forced failure\n' >&2
     exit 1
 fi
+while (( $# > 0 )) && [[ "$1" != "--" ]]; do
+    shift
+done
+(( $# > 0 )) && shift
+cms="${2:-}"
+trj="${3:-}"
+out="${4:-}"
+frames="${5:-}"
 case "${FAKE_PYMOL_MODE:-ok}" in
     fail) printf 'fake pymol: failure\n' >&2; exit 1 ;;
     nomarker) printf 'fake pse\n' > "$out"; exit 0 ;;
     nofile) printf 'PSE_OK states=3 atoms=10\n'; exit 0 ;;
 esac
 printf 'fake pse session for %s\n' "$cms" > "$out"
-printf 'PSE_OK states=3 atoms=10\n'
+if [[ -n "$frames" ]]; then
+    printf 'PSE_OK states=%s atoms=10\n' "${FAKE_PYMOL_OK_STATES:-$frames}"
+else
+    printf 'PSE_OK states=3 atoms=10\n'
+fi
 EOF
 chmod +x "$SANDBOX/fake-pymol"
 export FAKE_PYMOL_LOG="$PYMOL_LOG"
@@ -82,6 +135,8 @@ P1_TRJ="$P1/analysis/align/aligned_p1_trj"
 mkdir -p "$P1_TRJ"
 printf 'fake cms\n' > "$P1_CMS"
 : > "$P1_TRJ/metadata"
+printf 'export SYSTEM_NAME=p1\nexport MD_TIME_NS=300\nexport MD_TIME_PS=300000.0\n' \
+    > "$P1/project.resolved.conf"
 P1_PSE="$PSE_DIR/p1.pse"
 
 pse_is_current "$P1_PSE" "$P1_CMS" "$P1_TRJ"
@@ -118,6 +173,22 @@ assert_eq 0 "$?" "build exit"
 assert_file_exists "$P1_PSE"
 assert_contains "$(cat "$P1_PSE")" "aligned_p1-out.cms" "built session content"
 assert_eq 1 "$(wc -l < "$PYMOL_LOG")" "one PyMOL invocation"
+assert_file_exists "$P1_PSE.meta" "PSE metadata written"
+assert_eq "frames=30" "$(head -1 "$P1_PSE.meta")" "PSE metadata frame count"
+assert_eq 30 "$(awk 'END{print $NF}' "$PYMOL_LOG")" "frame count forwarded"
+
+pse_is_current "$P1_PSE" "$P1_CMS" "$P1_TRJ" 30
+assert_eq 0 "$?" "matching metadata is current"
+pse_is_current "$P1_PSE" "$P1_CMS" "$P1_TRJ" 10
+assert_eq 1 "$?" "different frame count invalidates session"
+rm -f "$P1_PSE.meta"
+pse_is_current "$P1_PSE" "$P1_CMS" "$P1_TRJ" 30
+assert_eq 1 "$?" "missing metadata invalidates session"
+printf 'frames=30\n' > "$P1_PSE.meta"
+touch -t 202001010000 "$P1_PSE.meta"
+pse_is_current "$P1_PSE" "$P1_CMS" "$P1_TRJ" 30
+assert_eq 1 "$?" "metadata older than session invalidates it"
+printf 'frames=30\n' > "$P1_PSE.meta"
 
 pse_build_one "$P1" p1 "$PSE_DIR" no
 assert_eq 0 "$?" "skip current exit"
@@ -126,6 +197,38 @@ assert_eq 1 "$(wc -l < "$PYMOL_LOG")" "current session is not rebuilt"
 pse_build_one "$P1" p1 "$PSE_DIR" yes
 assert_eq 0 "$?" "force rebuild exit"
 assert_eq 2 "$(wc -l < "$PYMOL_LOG")" "force rebuild invokes PyMOL"
+
+export FAKE_PYMOL_OK_STATES=5
+WARN_LOG=""
+pse_build_one "$P1" p1 "$PSE_DIR" yes
+assert_eq 0 "$?" "under-delivered state count still succeeds"
+assert_contains "$WARN_LOG" "has 5 states (requested 30)" "too few states warning"
+unset FAKE_PYMOL_OK_STATES
+assert_eq 3 "$(wc -l < "$PYMOL_LOG")" "under-delivered build invokes PyMOL"
+
+printf 'export SYSTEM_NAME=p1\nexport MD_TIME_NS=100\nexport MD_TIME_PS=100000.0\n' \
+    > "$P1/project.resolved.conf"
+: > "$PYMOL_LOG"
+pse_build_one "$P1" p1 "$PSE_DIR" no
+assert_eq 0 "$?" "shorter duration rebuild exit"
+assert_eq 1 "$(wc -l < "$PYMOL_LOG")" "shorter duration rebuilds without force"
+assert_eq 10 "$(awk 'END{print $NF}' "$PYMOL_LOG")" "shorter duration forwards 10"
+assert_eq "frames=10" "$(head -1 "$P1_PSE.meta")" "shorter duration metadata"
+printf 'export SYSTEM_NAME=p1\nexport MD_TIME_NS=300\nexport MD_TIME_PS=300000.0\n' \
+    > "$P1/project.resolved.conf"
+
+NODUR="$SANDBOX/projects/nodur"
+mkdir -p "$NODUR/analysis/align/aligned_nodur_trj"
+printf 'fake cms\n' > "$NODUR/analysis/align/aligned_nodur-out.cms"
+: > "$NODUR/analysis/align/aligned_nodur_trj/metadata"
+printf 'export SYSTEM_NAME=nodur\n' > "$NODUR/project.resolved.conf"
+: > "$PYMOL_LOG"
+WARN_LOG=""
+pse_build_one "$NODUR" nodur "$PSE_DIR" no
+assert_eq 2 "$?" "missing duration skip exit"
+assert_contains "$WARN_LOG" "MD duration missing" "missing duration warning"
+assert_not_exists "$PSE_DIR/nodur.pse"
+assert_eq 0 "$(wc -l < "$PYMOL_LOG")" "missing duration does not invoke PyMOL"
 
 P2="$SANDBOX/projects/p2"
 mkdir -p "$P2"
@@ -162,7 +265,8 @@ P3="$SANDBOX/projects/p3"
 mkdir -p "$P3/analysis/align/aligned_three_trj"
 printf 'fake cms\n' > "$P3/analysis/align/aligned_three-out.cms"
 : > "$P3/analysis/align/aligned_three_trj/metadata"
-printf 'export SYSTEM_NAME=three\n' > "$P3/project.resolved.conf"
+printf 'export SYSTEM_NAME=three\nexport MD_TIME_NS=300\nexport MD_TIME_PS=300000.0\n' \
+    > "$P3/project.resolved.conf"
 
 pse_run_all "$P1" "$P3" "$P2"
 assert_eq 0 "$?" "run all with one unready project exit"
@@ -182,10 +286,15 @@ DUP="$SANDBOX/projects/dup"
 mkdir -p "$DUP/analysis/align/aligned_p1_trj"
 printf 'fake cms\n' > "$DUP/analysis/align/aligned_p1-out.cms"
 : > "$DUP/analysis/align/aligned_p1_trj/metadata"
-printf 'export SYSTEM_NAME=p1\n' > "$DUP/project.resolved.conf"
+printf 'export SYSTEM_NAME=p1\nexport MD_TIME_NS=300\nexport MD_TIME_PS=300000.0\n' \
+    > "$DUP/project.resolved.conf"
 pse_run_all "$P1" "$DUP"
 assert_eq 0 "$?" "duplicate system name exit"
-assert_contains "$WARN_LOG" "duplicate SYSTEM_NAME 'p1'" "duplicate name warning"
+assert_file_exists "$PSE_DIR/p1.pse"
+dup_pse="$(compgen -G "$PSE_DIR/p1__*.pse" | head -1)"
+[[ -n "$dup_pse" ]]
+assert_eq 0 "$?" "duplicate project receives a suffixed session"
+assert_contains "$(cat "$PSE_DIR/p1.pse.meta")" "owner=" "base-name metadata records an owner"
 
 # ---------------------------------------------------------------------------
 # tools/build_pse.py under a stub pymol module.
@@ -197,20 +306,42 @@ import os
 
 class _Cmd:
     def __init__(self):
-        self.states = int(os.environ.get("FAKE_PYMOL_STATES", "3"))
+        self.loaded_states = int(os.environ.get("FAKE_PYMOL_STATES", "3"))
         self.atoms = int(os.environ.get("FAKE_PYMOL_ATOMS", "10"))
+        self.objects = {}
+        self.create_log = os.environ.get("FAKE_PYMOL_CREATE_LOG")
 
     def load(self, path, obj):
-        self.path = path
+        self.objects[obj] = 1
 
     def load_traj(self, trj, obj, format=None):
-        self.trj = trj
+        self.objects[obj] = self.loaded_states
 
     def count_states(self, obj):
-        return self.states
+        return self.objects.get(obj, 0)
 
     def count_atoms(self, obj):
         return self.atoms
+
+    def create(self, name, selection, source_state=0, target_state=0,
+               discrete=0):
+        source_total = self.objects.get(selection, 0)
+        if not 1 <= source_state <= source_total:
+            raise ValueError("source_state out of range")
+        if target_state == -1:
+            target_state = self.objects.get(name, 0) + 1
+        if target_state < 1:
+            raise ValueError("target_state out of range")
+        self.objects[name] = max(self.objects.get(name, 0), target_state)
+        if self.create_log:
+            with open(self.create_log, "a") as fh:
+                fh.write("{}\n".format(source_state))
+
+    def delete(self, name):
+        self.objects.pop(name, None)
+
+    def set_name(self, old_name, new_name):
+        self.objects[new_name] = self.objects.pop(old_name)
 
     def bg_color(self, *args):
         pass
@@ -226,25 +357,76 @@ class _Cmd:
 
     def save(self, out, format=None):
         with open(out, "w") as fh:
-            fh.write("fake pse\n")
+            fh.write("fake pse states={}\n".format(
+                self.objects.get("complex", 0)))
 
 
 cmd = _Cmd()
 PY
 
+CREATE_LOG="$SANDBOX/create.log"
 run_build_pse() {
     env -i PATH="/usr/bin:/bin" HOME="$SANDBOX/home" LC_ALL=C \
         PYTHONPATH="$SANDBOX/pyshim" FAKE_PYMOL_STATES="${FAKE_PYMOL_STATES:-3}" \
         FAKE_PYMOL_ATOMS="${FAKE_PYMOL_ATOMS:-10}" \
+        FAKE_PYMOL_CREATE_LOG="$CREATE_LOG" \
         python3 "$REPO_ROOT/tools/build_pse.py" "$@" 2>&1
 }
 
 OUT_PSE="$SANDBOX/built.pse"
+: > "$CREATE_LOG"
 out="$(run_build_pse "$P1_CMS" "$P1_TRJ" "$OUT_PSE")"
 rc=$?
 assert_eq 0 "$rc" "build_pse success exit"
 assert_contains "$out" "PSE_OK states=3 atoms=10" "build_pse success marker"
 assert_file_exists "$OUT_PSE"
+assert_eq "" "$(cat "$CREATE_LOG")" "no sampling without FRAMES"
+assert_contains "$(cat "$OUT_PSE")" "states=3" "unsampled session keeps all states"
+
+: > "$CREATE_LOG"
+out="$(FAKE_PYMOL_STATES=11 run_build_pse "$P1_CMS" "$P1_TRJ" "$OUT_PSE" 4)"
+rc=$?
+assert_eq 0 "$rc" "sampled build exit"
+assert_contains "$out" "PSE_OK states=4 atoms=10" "sampled build marker"
+assert_eq "$(printf '1\n4\n8\n11')" "$(cat "$CREATE_LOG")" "sampled states are evenly spaced"
+assert_contains "$(cat "$OUT_PSE")" "states=4" "sampled session state count"
+
+: > "$CREATE_LOG"
+out="$(FAKE_PYMOL_STATES=301 run_build_pse "$P1_CMS" "$P1_TRJ" "$OUT_PSE" 30)"
+rc=$?
+assert_eq 0 "$rc" "301-state sampling exit"
+assert_contains "$out" "PSE_OK states=30 atoms=10" "301-state sampling marker"
+assert_eq 30 "$(wc -l < "$CREATE_LOG")" "301-state sampling count"
+assert_eq 1 "$(head -1 "$CREATE_LOG")" "301-state sampling first state"
+assert_eq 301 "$(tail -1 "$CREATE_LOG")" "301-state sampling last state"
+assert_eq 30 "$(sort -n -u "$CREATE_LOG" | wc -l)" "301-state sampling unique states"
+
+: > "$CREATE_LOG"
+out="$(FAKE_PYMOL_STATES=301 run_build_pse "$P1_CMS" "$P1_TRJ" "$OUT_PSE" 1)"
+rc=$?
+assert_eq 0 "$rc" "single-frame sampling exit"
+assert_contains "$out" "PSE_OK states=1 atoms=10" "single-frame sampling marker"
+assert_eq 1 "$(cat "$CREATE_LOG")" "single frame keeps the first state"
+
+: > "$CREATE_LOG"
+out="$(run_build_pse "$P1_CMS" "$P1_TRJ" "$OUT_PSE" 10)"
+rc=$?
+assert_eq 0 "$rc" "frames above loaded exit"
+assert_contains "$out" "PSE_OK states=3 atoms=10" "frames above loaded keeps all states"
+assert_eq "" "$(cat "$CREATE_LOG")" "frames above loaded does not sample"
+
+out="$(run_build_pse "$P1_CMS" "$P1_TRJ" "$OUT_PSE" -1)"
+rc=$?
+assert_eq 2 "$rc" "negative frame count usage exit"
+out="$(run_build_pse "$P1_CMS" "$P1_TRJ" "$OUT_PSE" abc)"
+rc=$?
+assert_eq 2 "$rc" "non-integer frame count usage exit"
+out="$(run_build_pse "$P1_CMS" "$P1_TRJ" "$OUT_PSE" 3.5)"
+rc=$?
+assert_eq 2 "$rc" "fractional frame count usage exit"
+out="$(run_build_pse "$P1_CMS" "$P1_TRJ" "$OUT_PSE" 1 2)"
+rc=$?
+assert_eq 2 "$rc" "too many arguments usage exit"
 
 out="$(run_build_pse "$P1_CMS" "$P1_TRJ")"
 rc=$?
@@ -273,7 +455,8 @@ printf '#!/bin/bash\nexec "$@"\n' > "$FAKE_SCHRODINGER/run"
 chmod +x "$FAKE_SCHRODINGER/run"
 CP="$WORK/projects/cp1"
 mkdir -p "$CP/results" "$CP/analysis/align/aligned_cp1_trj"
-printf 'export SYSTEM_NAME=cp1\n' > "$CP/project.resolved.conf"
+printf 'export SYSTEM_NAME=cp1\nexport MD_TIME_NS=300\nexport MD_TIME_PS=300000.0\n' \
+    > "$CP/project.resolved.conf"
 printf '{"mean": -42.1, "sem": 0.5, "n": 10, "csv": ""}\n' \
     > "$CP/results/mmgbsa_summary.json"
 : > "$CP/results/cp1-out_Ligand_RMSD.png"
@@ -295,6 +478,26 @@ rc=$?
 assert_eq 0 "$rc" "collect default PSE exit"
 assert_file_exists "$WORK/results/pse/cp1.pse"
 assert_contains "$out" "Open $WORK/results/pse/" "collect PSE next step"
+assert_eq "frames=30" "$(head -1 "$WORK/results/pse/cp1.pse.meta")" "collect PSE metadata"
+assert_eq 30 "$(awk 'END{print $NF}' "$PYMOL_LOG")" "collect forwards frame count"
+
+: > "$PYMOL_LOG"
+out="$(run_collect --color=never)"
+rc=$?
+assert_eq 0 "$rc" "collect current PSE exit"
+assert_eq 0 "$(wc -l < "$PYMOL_LOG")" "current PSE is not rebuilt"
+
+printf 'export SYSTEM_NAME=cp1\nexport MD_TIME_NS=100\nexport MD_TIME_PS=100000.0\n' \
+    > "$CP/project.resolved.conf"
+: > "$PYMOL_LOG"
+out="$(run_collect --color=never)"
+rc=$?
+assert_eq 0 "$rc" "collect changed duration exit"
+assert_eq 1 "$(wc -l < "$PYMOL_LOG")" "changed duration rebuilds PSE"
+assert_eq 10 "$(awk 'END{print $NF}' "$PYMOL_LOG")" "changed duration forwards 10"
+assert_eq "frames=10" "$(head -1 "$WORK/results/pse/cp1.pse.meta")" "changed duration metadata"
+printf 'export SYSTEM_NAME=cp1\nexport MD_TIME_NS=300\nexport MD_TIME_PS=300000.0\n' \
+    > "$CP/project.resolved.conf"
 
 rm -rf "$WORK/results/pse"
 out="$(run_collect --color=never --no-pse)"

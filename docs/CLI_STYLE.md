@@ -90,7 +90,7 @@ Aliases in `~/.bashrc` are direct script paths, so `--color` passes through
 without wrapper changes. Parent commands export `SCH_COLOR`, so children
 (`desmond-batch` -> `desmond-submit`, etc.) use the same mode.
 
-The eight `desmond-*` entry points and the two structure generators
+The nine `desmond-*` entry points and the two structure generators
 (`generate_systems.py`, `inspect_structure.py`) expose `--color`. Internal PBS
 tools (`tools/*.py`) and stage scripts write to log files; they rely on auto
 downgrade plus the PBS-level `SCH_COLOR=never` and intentionally stay plain.

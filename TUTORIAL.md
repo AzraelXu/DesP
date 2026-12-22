@@ -711,6 +711,42 @@ scratch 在计算节点本地，`qdel` 或 walltime 硬杀可能回传不了。*
 不可靠（`--restart-md` 仅作实验性入口）。如果目标机 walltime 上限较短，建议
 拆分 MD 或与管理员商量提高 walltime。详细实测见 README 的“已知限制与管理员排错”。
 
+### 7.5 为已有项目补做接触图
+
+部署前完成、没有接触图作业的项目不会被 `desmond-results` 自动补交。确认
+`analysis/rmsd/<P>-out.eaf` 仍可读取后，可只补接触图阶段：
+
+```bash
+desmond-submit <项目>/system.conf.snapshot --from contacts
+```
+
+该入口只提交 contacts，不重跑 MD、分析或 MM-GBSA，并保留原作业记录。
+提交前会用 EAF 记录的配体/受体选择核对原子集不重叠、接触数据非空，并确认
+EAF 引用的对齐 CMS 和轨迹仍存在。没有这些输入时不会生成可能选错配体的图。
+
+PSE 的 `.pse` 和 `.pse.meta` 是一对：后者记录帧数、所属项目和输入哈希，
+用于跳过重建及防止不同项目覆盖。名称按项目稳定登记；同名项目会得到带
+后缀的会话，已确定的名称不会因其他项目增减或目录改名而变化。
+孤立且没有会话的 `.meta` 会被清理，有会话的文件不会。
+
+### 7.6 从完成的轨迹继续 300 ns
+
+`desmond-continue` 只接受已经完成**自身配置时长**、且没有运行/排队作业的
+项目。它从原生产轨迹最后一帧取坐标和完整盒子，以原 MD 输入结构保留力场
+参数，在新项目中重新生成速度并运行一段默认 300 ns 的 MD；不重做建系和
+最小化，也不修改原项目。
+
+```bash
+desmond-continue my_sys             # 新项目 my_sys_c1，300 ns
+desmond-continue my_sys --time 300  # 显式指定段长
+desmond-continue my_sys_c1          # 沿同一来源继续下一段 my_sys_c2
+```
+
+这是“末帧重新起跑”，不是检查点续跑：新段前几皮秒温压会有短暂调整。
+段内被 walltime 停下时，用该新项目现有的 `--from md --restart-md` 继续；
+要对同一来源另开分支，显式加 `--allow-branch`。默认已有续跑子项目时拒绝
+再次从父项目创建，避免误分叉。
+
 ---
 
 ## 8. 批量提交
@@ -800,7 +836,9 @@ $SCH_WORK_ROOT/projects/<P>/            # P = SYSTEM_NAME
 ├── analysis/
 │   ├── align/aligned_<P>-out.cms + aligned_<P>_trj/
 │   ├── rmsd/<P>-in.eaf、<P>-out.eaf、CSV/XLSX/PNG
+│   ├── contacts/                   # SID 中间产物、校验和发布记录
 │   └── mmgbsa/CSV、summary.json、summary.md
+├── results/contacts/               # 仅 LP-Contacts_2d-Summary.svg/.png
 └── results/                        # 整理后的图/表
 ```
 
@@ -814,6 +852,8 @@ $SCH_WORK_ROOT/projects/<P>/            # P = SYSTEM_NAME
 - [ ] `desmond_md_job_<P>_trj/` 非空
 - [ ] `analysis/rmsd/<P>-out.eaf`、配体 RMSD CSV/PNG、蛋白 RMSD PNG/XLSX
 - [ ] `analysis/mmgbsa/summary.json` 有 n>0
+- [ ] `$SCH_WORK_ROOT/results/contacts/<P>/` 有两张可打开的 LP-Contacts 图
+      （缺失或过期只警告，不影响其他结果）
 - [ ] `$SCH_WORK_ROOT/results/` 有整理后的文件
 
 ---
@@ -840,6 +880,45 @@ $SCH_WORK_ROOT/projects/<P>/            # P = SYSTEM_NAME
 - MM-GBSA 是端点近似，不含熵；不要用绝对值直接和实验 ΔG 比较，适合同一靶点
   系列相对排序。
 
+### 11.3 二次重复 MD（r1/r2…）
+
+首轮全部完成后，可以按 MM-GBSA 均值筛选化合物做独立重复。筛选字段是
+`r_psp_MMGBSA_dG_Bind`（kcal/mol，负值越负结合越强），参数语义为
+**mean ΔG ≤ `--gb-cutoff`**：
+
+```bash
+cd /path/to/your_work_root
+
+# 只输出入选名单、GB、起点、目标目录和提交命令；不写任何文件
+desmond-repeat --gb-cutoff -100 --dry-run
+
+# 正式提交：默认 r1，新随机种子，复用首轮 min 输出作为 MD 起点
+desmond-repeat --gb-cutoff -100
+
+# 目标已存在时的策略
+desmond-repeat --gb-cutoff -100 --on-existing skip   # 跳过已存在目标
+desmond-repeat --gb-cutoff -100 --on-existing error  # 有冲突就退出
+desmond-repeat --gb-cutoff -100 --max-parallel 2     # 最多 2 条链在飞
+```
+
+输出与命名：
+
+- r1 项目：`projects/<P>_r1/`（`SYSTEM_NAME=<P>_r1`，`REPEAT_ID=r1`）；
+- 配置：`systems/repeats/<P>.r1.conf`；
+- PBS/日志：`projects/<P>_r1/pbs/md.r1_<时间戳>.pbs`、
+  `logs/pbs/md.r1_<时间戳>.out`；作业名 `mpD_<P>_r1`；
+- 结果：`projects/<P>_r1/analysis/...`；汇总新增
+  `results/rounds_summary.csv` / `.md`（`run_id=r0/r1`，`delta_vs_r0`），
+  首轮的 `mmgbsa_summary.md` 保持 r0-only；
+- 防覆盖：已有 repeat 项目默认自动用 r2/r3；foreign 目录默认报错；
+  `--on-existing skip` 跳过。准备中断（无 `jobs.env`）时同参数重跑会续交。
+
+短 pilot 可用 `--override MD_TIME_NS=0.1 --override MD_TRAJ_INTERVAL_PS=10
+--override MMGBSA_LAST_NS=0.1`，并用环境变量 `PBS_WALLTIME_*` 缩短作业；
+正式重复不要带 override。恢复失败链用现有
+`desmond-submit <conf> --from md --force md`（或 `--restart-md`），
+不要另建一套重试流程。
+
 ---
 
 ## 12. 命令与 ASL 速查
@@ -864,6 +943,10 @@ cd /path/to/your_work_root     # 先进入工作区；以下用相对路径
 "$PIPELINE/scripts/submit_batch.sh" --dry-run systems/
 "$PIPELINE/scripts/submit_batch.sh" systems/
 
+# 二次重复（按 MM-GBSA 阈值）
+"$PIPELINE/scripts/submit_repeats.sh" --gb-cutoff -100 --dry-run
+"$PIPELINE/scripts/submit_repeats.sh" --gb-cutoff -100
+
 # 监控
 "$PIPELINE/scripts/status.sh" foo
 qstat -u "$USER"
@@ -882,6 +965,8 @@ desmond-check
 desmond-smoke
 desmond-submit systems/foo.conf --dry-run
 desmond-submit systems/foo.conf
+desmond-repeat --gb-cutoff -100 --dry-run
+desmond-repeat --gb-cutoff -100
 desmond-status foo
 desmond-status --all
 desmond-results
