@@ -1,6 +1,9 @@
 #!/bin/bash
 # Deploy this git checkout to the shared read-only install, and by default also
 # to cluster1 (see deploy_cluster1.sh).
+# A timestamped backup <destination>-<TS> is created before syncing; after a
+# successful local deploy, older timestamped backups for that destination are
+# removed so only the newest rollback copy remains.
 # Usage: ./deploy.sh [destination] [--local-only]
 set -euo pipefail
 
@@ -13,7 +16,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --local-only) LOCAL_ONLY=1 ;;
         -h|--help)
-            sed -n '2,3p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,7p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         -*) echo "Unknown option: $1" >&2; exit 2 ;;
         *)
@@ -27,13 +30,30 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 DST="${DST:-/opt/desmond_md_pipeline}"
+DST="${DST%/}"
+TS="$(date +%Y%m%d-%H%M%S)"
 
 if [[ "$(id -u)" -eq 0 ]]; then
     RSYNC=(rsync)
     CHOWN=(chown)
+    CP=(cp -a)
+    RM=(rm -rf)
 else
     RSYNC=(sudo rsync)
     CHOWN=(sudo chown)
+    CP=(sudo cp -a)
+    RM=(sudo rm -rf)
+fi
+
+BACKUP=""
+if [[ -e "${DST}" ]]; then
+    BACKUP="${DST}-${TS}"
+    if [[ -e "${BACKUP}" ]]; then
+        echo "ERROR: backup already exists: ${BACKUP}" >&2
+        exit 1
+    fi
+    echo "Backing up ${DST} -> ${BACKUP}"
+    "${CP[@]}" -L "${DST}" "${BACKUP}"
 fi
 
 echo "Deploying ${SRC} -> ${DST}"
@@ -44,6 +64,19 @@ echo "Deploying ${SRC} -> ${DST}"
     --exclude .gpu_locks \
     "${SRC}/" "${DST}/"
 "${CHOWN[@]}" -R root:root "${DST}"
+
+# Keep only the backup created by this deploy; remove earlier backups.
+if [[ -n "${BACKUP}" && -d "${BACKUP}" ]]; then
+    shopt -s nullglob
+    for old in "${DST}"-[0-9]*; do
+        if [[ ! -d "${old}" || "${old}" == "${BACKUP}" ]]; then
+            continue
+        fi
+        echo "Removing previous backup: ${old}"
+        "${RM[@]}" -- "${old}"
+    done
+    shopt -u nullglob
+fi
 
 if [[ "${LOCAL_ONLY}" -eq 1 ]]; then
     echo "Skipping cluster1 sync (--local-only)."
