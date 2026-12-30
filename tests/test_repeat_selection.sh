@@ -120,6 +120,21 @@ assert_contains "$out" "selected: 1" "cutoff excludes less negative"
 assert_contains "$out" "[EXCLUDED] strong" "strong excluded at -130"
 
 # ---------------------------------------------------------------------------
+# Omitting --gb-cutoff selects every round-0 compound with start files,
+# including projects without MM-GBSA results.
+# ---------------------------------------------------------------------------
+out="$(run_repeat --dry-run)"
+rc=$?
+assert_eq 0 "$rc" "all-mode dry-run exit"
+assert_contains "$out" "all round-0 compounds (no GB cutoff)" "all-mode label"
+assert_contains "$out" "strong  mean=-120.00" "all-mode keeps strong"
+assert_contains "$out" "weak  mean=-80.00" "all-mode ignores the old cutoff"
+assert_contains "$out" "badnan  no MM-GBSA result" "all-mode includes NaN summary"
+assert_contains "$out" "missing  no MM-GBSA result" "all-mode includes missing summary"
+assert_contains "$out" "csvonly  mean=-150.00" "all-mode keeps csv fallback"
+assert_contains "$out" "selected: 5" "all-mode selects all eligible compounds"
+
+# ---------------------------------------------------------------------------
 # Repeat id selection and existing-target policies.
 # ---------------------------------------------------------------------------
 out="$(run_repeat --gb-cutoff -100 --repeat-id r3 --dry-run)"
@@ -180,6 +195,11 @@ rm -f "$WORK/projects/weak/desmond_min_job_weak/desmond_min_job_weak-out.cms"
 out="$(run_repeat --gb-cutoff -50 --dry-run)"
 assert_contains "$out" "[SKIP]     weak" "missing min CMS skipped"
 assert_contains "$out" "round-0 minimized CMS not found" "missing min CMS reason"
+
+out="$(run_repeat --dry-run)"
+assert_contains "$out" "[SKIP]     weak" "all-mode skips missing min CMS"
+assert_contains "$out" "round-0 minimized CMS not found" "all-mode min CMS reason"
+assert_contains "$out" "selected: 4" "all-mode excludes missing-start compound"
 
 rc=0
 run_repeat --gb-cutoff NaN --dry-run >/dev/null 2>&1 || rc=$?

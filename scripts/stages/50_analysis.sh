@@ -71,7 +71,7 @@ log INFO "generating EAF (protein=${RECEPTOR_ASL}; ligand=${LIGAND_ASL})"
 require_file "${RMSD_DIR}/${P}-in.eaf" "event-analysis EAF"
 
 log INFO "computing RMSD from EAF"
-"${SCHRODINGER}/run" analyze_simulation.py \
+"${SCHRODINGER}/run" python3 "${PIPELINE_ROOT}/tools/run_analysis_simulation.py" \
     "$ALIGNED_CMS" \
     "$ALIGNED_TRJ" \
     "${P}-out.eaf" \

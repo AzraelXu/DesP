@@ -404,10 +404,12 @@ project_total_duration() {
     fi
 }
 
-# Find the newest Desmond engine log for a running MD job. multisim runs the
-# engine in a scratch directory (SCHRODINGER_TMPDIR, SCH_SCRATCH_DIR, or
-# $HOME/tmp/$USER) and copies the log into the project only when the stage
-# finishes; check both places.
+# Find the newest Desmond engine log for a running MD job. Schrodinger runs
+# the engine in a scratch directory (SCHRODINGER_TMPDIR, SCH_SCRATCH_DIR, or
+# $HOME/tmp), either directly in it or in the per-user subdirectory
+# <scratch>/<user> (e.g. /home/sch -> /home/sch/<user>/desmond_md_job_<name>),
+# and copies the log into the project only when the stage finishes; check all
+# places.
 find_md_engine_log() {
     local pdir="$1"
     local name="$2"
@@ -416,17 +418,32 @@ find_md_engine_log() {
     local base="$pdir/desmond_md_job_${name}/desmond_md_job_${name}.log"
     [[ -f "$base" ]] && candidates+=("$base")
     local user="${USER:-}"
-    local root
-    for root in "${SCHRODINGER_TMPDIR:-}" "${SCH_SCRATCH_DIR:-}" "${TMPDIR:-}" \
-                "${HOME:-}/tmp/${user}" "${HOME:-}/tmp"; do
+    [[ -n "$user" ]] || user="$(id -un 2>/dev/null || true)"
+    local -a roots=("${SCHRODINGER_TMPDIR:-}" "${SCH_SCRATCH_DIR:-}" "${TMPDIR:-}")
+    if [[ -n "${HOME:-}" ]]; then
+        roots+=("${HOME%/}/tmp")
+    fi
+    local root dir
+    local -A seen_dirs=()
+    for root in "${roots[@]}"; do
         [[ -n "$root" && -d "$root" ]] || continue
-        local d=""
-        while IFS= read -r -d '' d; do
-            [[ -f "$d/desmond_md_job_${name}.log" ]] \
-                && candidates+=("$d/desmond_md_job_${name}.log")
-        done < <(find "$root" -maxdepth 1 -type d \
-            \( -name "desmond_md_job_${name}" -o -name "desmond_md_job_${name}.*" \) \
-            -print0 2>/dev/null)
+        [[ "$root" == "/" ]] || root="${root%/}"
+        local -a dirs=("$root")
+        if [[ -n "$user" ]]; then
+            dirs+=("$root/$user")
+        fi
+        for dir in "${dirs[@]}"; do
+            [[ -n "$dir" && -d "$dir" ]] || continue
+            [[ -z "${seen_dirs[$dir]:-}" ]] || continue
+            seen_dirs[$dir]=1
+            local d=""
+            while IFS= read -r -d '' d; do
+                [[ -f "$d/desmond_md_job_${name}.log" ]] \
+                    && candidates+=("$d/desmond_md_job_${name}.log")
+            done < <(find "$dir" -maxdepth 1 -type d \
+                \( -name "desmond_md_job_${name}" -o -name "desmond_md_job_${name}.*" \) \
+                -print0 2>/dev/null)
+        done
     done
     (( ${#candidates[@]} > 0 )) || return 1
     local best="" best_mtime=-1 best_chem="-1"

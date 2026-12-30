@@ -10,12 +10,14 @@ fail=0
 echo "== Syntax checks =="
 for f in config.sh scripts/lib/common.sh scripts/lib/bashrc.sh \
          scripts/lib/ui.sh scripts/lib/project_resolve.sh \
+         scripts/lib/prepwizard.sh \
          scripts/lib/pse.sh \
          scripts/lib/status_state.sh scripts/lib/status_report.sh \
          scripts/lib/status_reported.sh \
          scripts/init_user.sh scripts/check_env.sh scripts/submit_smoke.sh \
          scripts/submit_system.sh scripts/submit_batch.sh scripts/submit_repeats.sh \
          scripts/status.sh scripts/collect_results.sh scripts/generate_systems.sh \
+         scripts/stages/50_analysis.sh \
          tests/fixtures/fake_schrodinger/run; do
     if bash -n "$f"; then
         printf '  OK   %s\n' "$f"
@@ -33,6 +35,9 @@ if command -v python3 >/dev/null 2>&1; then
             scripts/generate_systems.py scripts/system_generation.py \
             scripts/repeat_selection.py scripts/submit_repeats.py \
             scripts/inspect_structure.py tools/build_pse.py \
+            tools/run_analysis_simulation.py tools/validate_contacts_input.py \
+            tools/validate_metal_his.py \
+            scripts/lib/contacts.py \
             tests/fixtures/make_structure_report.py; then
         printf '  OK   python scripts\n'
     else

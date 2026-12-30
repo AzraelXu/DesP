@@ -24,6 +24,7 @@ SVG_SUFFIX = "LP-Contacts_2d-Summary.svg"
 STATE_REL = os.path.join("analysis", "contacts", "state.json")
 VERSIONS_REL = os.path.join("analysis", "contacts", "versions")
 VISIBLE_REL = os.path.join("results", "contacts")
+LARGE_LIGAND_ATOMS = 350
 
 
 def sha256_file(path):
@@ -99,6 +100,45 @@ def format_ok(name, path):
     if name.endswith(".svg"):
         return is_svg(path)
     return False
+
+
+def contact_result_columns(keyword):
+    """Return ProtLigInter result columns that hold per-frame contact lists."""
+    if keyword is None:
+        return []
+    return [key for key in keyword.keys()
+            if str(key).endswith("Result")
+            and isinstance(keyword[key], (list, tuple))]
+
+
+def count_contact_frames(keyword):
+    """Count frames with at least one contact in any result column."""
+    frames = set()
+    for key in contact_result_columns(keyword):
+        for index, row in enumerate(keyword[key]):
+            if isinstance(row, (list, tuple)) and len(row):
+                frames.add(index)
+    return len(frames)
+
+
+def contact_result_error(keyword, ligand_atom_count, contact_frames):
+    """Return a diagnostic for an EAF without usable contact results."""
+    if contact_result_columns(keyword):
+        if contact_frames:
+            return ""
+        return "EAF contains no protein-ligand contacts for the recorded selections"
+    count = ligand_atom_count or 0
+    subject = ("the {}-atom ligand".format(count) if count
+               else "the selected ligand")
+    hint = ("rerun analysis and check its log for "
+            "'Cannot initialize ProtLigInter'")
+    if count > LARGE_LIGAND_ATOMS:
+        hint = ("Schrodinger skips ProtLigInter ligands with more than {} "
+                "atoms; rerun analysis with the pipeline wrapper and check "
+                "its log for 'Cannot initialize ProtLigInter'".format(
+                    LARGE_LIGAND_ATOMS))
+    return "EAF has no computed protein-ligand contact results for {}: {}".format(
+        subject, hint)
 
 
 def find_pair(directory):

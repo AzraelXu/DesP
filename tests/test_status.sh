@@ -149,6 +149,57 @@ colored="$(run_status "$worksr" psroot --color=always)"
 assert_contains "$colored" $'\033[' "status --color=always colors output"
 
 # ---------------------------------------------------------------------------
+# Schrodinger stores job dirs in a per-user scratch subdirectory (<root>/<user>).
+# ---------------------------------------------------------------------------
+reset_status_state
+worku="$SANDBOX/work-scratch-user"
+psu="$worku/projects/psuser"
+make_project "$psu" psuser
+write_jobs_env "$psu" run1 "$submitted"
+write_done "$psu" prepwizard 991 run1 "$submitted" "$(ts $((now - 7000)))"
+write_done "$psu" setup 991 run1 "$submitted" "$(ts $((now - 7000)))"
+write_done "$psu" min 994 run1 "$submitted" "$(ts $((now - 7000)))"
+user_scratch="$SANDBOX/site-scratch-user"
+user_log="$user_scratch/testuser/desmond_md_job_psuser.1/desmond_md_job_psuser.log"
+mkdir -p "$(dirname "$user_log")"
+for i in 1 2 3 4 5; do
+    printf 'Chemical time: %s ps, Step: %s, ns/day: 250.1\n' \
+        "$((i * 86))" "$((i * 100))" >> "$user_log"
+done
+# A stale log directly in the scratch root must not hide the newer per-user log.
+stale_log="$user_scratch/desmond_md_job_psuser/desmond_md_job_psuser.log"
+mkdir -p "$(dirname "$stale_log")"
+printf 'Chemical time: 10.0 ps, Step: 20, ns/day: 100.1\n' > "$stale_log"
+touch -d "$(ts $((now - 3600)))" "$stale_log"
+# Another user's decoy is newer and would win if it were scanned.
+other_log="$user_scratch/otheruser/desmond_md_job_psuser/desmond_md_job_psuser.log"
+mkdir -p "$(dirname "$other_log")"
+printf 'Chemical time: 9999.0 ps, Step: 1, ns/day: 999.9\n' > "$other_log"
+touch -d "$(ts $((now + 60)))" "$other_log"
+write_qstat_fixture "$SANDBOX/qstat" 995 R \
+    "resources_used.walltime = 02:14:00" \
+    "Resource_List.walltime = 96:00:00" \
+    "start_time = $(ts_qstat $((now - 8040)))"
+write_qstat_fixture "$SANDBOX/qstat" 996 H \
+    "Hold_Types = s" "Resource_List.walltime = 12:00:00"
+write_qstat_fixture "$SANDBOX/qstat" 997 H \
+    "Hold_Types = s" "Resource_List.walltime = 48:00:00"
+
+out="$(SCHRODINGER_TMPDIR=/nonexistent SCH_SCRATCH_DIR="$user_scratch" run_status "$worku" psuser)"
+assert_contains "$out" "Progress: 430 / 300000.0 ps (0.1%), avg rate 250.1 ns/day (avg10)" \
+    "per-user SCH_SCRATCH_DIR progress"
+assert_contains "$out" "Log     : $user_log" "per-user SCH_SCRATCH_DIR log path"
+assert_contains "$out" "ETA     : ~" "per-user SCH_SCRATCH_DIR ETA"
+assert_not_contains "$out" "otheruser" "other user's scratch dir not scanned"
+assert_not_contains "$out" "9999" "other user's progress not used"
+
+out="$(SCH_SCRATCH_DIR=/nonexistent SCHRODINGER_TMPDIR="$user_scratch" run_status "$worku" psuser)"
+assert_contains "$out" "Progress: 430 / 300000.0 ps (0.1%), avg rate 250.1 ns/day (avg10)" \
+    "per-user SCHRODINGER_TMPDIR progress"
+assert_contains "$out" "Log     : $user_log" "per-user SCHRODINGER_TMPDIR log path"
+assert_contains "$out" "ETA     : ~" "per-user SCHRODINGER_TMPDIR ETA"
+
+# ---------------------------------------------------------------------------
 # Failed min: FAILED line, blocked downstream, PBS/stage-log tail.
 # ---------------------------------------------------------------------------
 reset_status_state

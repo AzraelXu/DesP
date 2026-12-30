@@ -78,7 +78,10 @@ if [[ "$2" == *validate_contacts_input.py ]]; then
     done
     exit 0
 fi
-if [[ "$1" == "event_analysis.py" ]]; then exit 7; fi
+if [[ "$1" == "event_analysis.py" ]]; then
+    printf '%s\n' "${SCHRODINGER_TMPDIR:-}" > "$REPORT_TMP_LOG"
+    exit 7
+fi
 exec "$@"
 RUN
 chmod +x "$FAIL_SCHR/run"
@@ -92,8 +95,12 @@ PROJECT_DIR="$PROJECT"
 LIGAND_ASL="chain B"
 RECEPTOR_ASL="chain A"
 CONF
-bash "$REPO_ROOT/scripts/stages/55_contacts.sh" "$PROJECT" >/dev/null 2>&1
+REPORT_TMP_LOG="$SANDBOX/report_tmpdir.log"
+REPORT_TMP_LOG="$REPORT_TMP_LOG" \
+    bash "$REPO_ROOT/scripts/stages/55_contacts.sh" "$PROJECT" >/dev/null 2>&1
 assert_eq 1 "$?" "generation failure is reported by the stage"
+grep -Eq "/analysis/contacts/run\.[A-Za-z0-9]+/tmp$" "$REPORT_TMP_LOG"
+assert_eq 0 "$?" "event_analysis uses a per-run SCHRODINGER_TMPDIR"
 assert_contains "$(cat "$PROJECT/analysis/contacts/state.json")" '"status": "failed"' \
     "failed state is recorded"
 [[ ! -e "$PROJECT/results/contacts" ]]

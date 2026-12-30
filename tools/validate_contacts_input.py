@@ -11,6 +11,11 @@ import json
 import os
 import sys
 
+TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(TOOLS_DIR), "scripts", "lib"))
+
+import contacts  # noqa: E402
+
 from schrodinger import structure
 from schrodinger.application.desmond.packages import topo
 from schrodinger.structutils import analyze
@@ -36,18 +41,6 @@ def fail(message, report_path=None):
         record_result(report_path, {"ok": False, "error": message})
     print(message, file=sys.stderr)
     return 1
-
-
-def count_contact_frames(keyword):
-    result_keys = [key for key in keyword.keys() if key.endswith("Result")]
-    frames_with_contacts = set()
-    for key in result_keys:
-        rows = keyword[key]
-        for index in range(len(rows)):
-            row = rows[index]
-            if len(row):
-                frames_with_contacts.add(index)
-    return len(frames_with_contacts)
 
 
 def main(argv=None):
@@ -113,20 +106,21 @@ def main(argv=None):
         return fail("EAF ligand and receptor selections overlap in {} atom(s)".format(
             len(overlap)), args.json_out)
 
-    contacts = None
+    contact_keyword = None
     keywords = cfg["Keywords"] if "Keywords" in cfg else []
     for keyword in keywords:
         for name in keyword:
             if str(name) == "ProtLigInter":
-                contacts = keyword[name]
+                contact_keyword = keyword[name]
                 break
-    if contacts is None:
+    if contact_keyword is None:
         return fail("EAF contains no protein-ligand contact analysis; rerun analysis",
                     args.json_out)
-    contact_frames = count_contact_frames(contacts)
-    if contact_frames == 0:
-        return fail("EAF contains no protein-ligand contacts for the recorded "
-                    "selections", args.json_out)
+    contact_frames = contacts.count_contact_frames(contact_keyword)
+    error = contacts.contact_result_error(contact_keyword, len(ligand_atoms),
+                                          contact_frames)
+    if error:
+        return fail(error, args.json_out)
 
     chains = sorted(set(cms_st.atom[index].chain for index in ligand_atoms))
     report = {
