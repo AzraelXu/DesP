@@ -126,6 +126,11 @@ run_repeat() {
 
 make_r0 "$WORK" a -120
 make_r0 "$WORK" b -110
+cat >> "$WORK/projects/a/project.resolved.conf" <<'EOF'
+export PREPWIZARD_EPIK_PH=7.5
+export PREPWIZARD_FORCE_STATES='A:377=HIE'
+export PREPWIZARD_METAL_QA_ACTION=error
+EOF
 
 src_a="$WORK/projects/a/desmond_min_job_a/desmond_min_job_a-out.cms"
 src_a_sha="$(sha256sum "$src_a" | awk '{print $1}')"
@@ -161,6 +166,9 @@ assert_contains "$conf_text" 'REPEAT_EXCLUDE_SEEDS="12345"' "round-0 seed exclud
 assert_contains "$conf_text" 'MD_SEED=""' "repeat seed left empty"
 assert_not_contains "$conf_text" "SYSTEM_CONF=" "no stale SYSTEM_CONF"
 assert_not_contains "$conf_text" "PBS_WALLTIME_MD=" "scheduler values not pinned"
+assert_contains "$conf_text" 'PREPWIZARD_EPIK_PH="7.5"' "optional EPIK pH copied"
+assert_contains "$conf_text" 'PREPWIZARD_FORCE_STATES="A:377=HIE"' "optional force states copied"
+assert_contains "$conf_text" 'PREPWIZARD_METAL_QA_ACTION="error"' "optional QA policy copied"
 
 md_pbs="$(ls "$WORK/projects/a_r1/pbs/"md.r1_*.pbs | head -1)"
 assert_file_exists "$md_pbs"
@@ -245,5 +253,28 @@ assert_dir_exists "$MP/projects/c_r1"
 assert_dir_exists "$MP/projects/d_r1"
 assert_eq 8 "$(wc -l < "$QSUB_LOG")" "max-parallel submits both chains"
 assert_eq "6" "$(cat "$QSTAT_COUNTER")" "one chain counted as three job queries"
+
+# ---------------------------------------------------------------------------
+# Without --gb-cutoff every round-0 compound is repeated, even without
+# an MM-GBSA result.
+# ---------------------------------------------------------------------------
+ALL="$SANDBOX/work_all"
+mkdir -p "$ALL/projects" "$ALL/systems"
+printf 'SCH_WORK_ROOT=%s\n' "$ALL" > "$ALL/.desmond_work_root"
+make_r0 "$ALL" g -120
+make_r0 "$ALL" h -120
+rm -f "$ALL/projects/h/results/mmgbsa_summary.json"
+out="$(run_repeat "$ALL")"
+rc=$?
+assert_eq 0 "$rc" "all-mode submit exit"
+assert_contains "$out" "submitted g_r1" "all-mode submits g_r1"
+assert_contains "$out" "submitted h_r1" "all-mode submits h_r1 without MM-GBSA"
+assert_dir_exists "$ALL/projects/g_r1"
+assert_dir_exists "$ALL/projects/h_r1"
+conf_h="$(cat "$ALL/systems/repeats/h.r1.conf")"
+assert_contains "$conf_h" 'REPEAT_SELECTION_GB=""' "all-mode leaves selection GB empty"
+assert_contains "$conf_h" 'REPEAT_SELECTION_CUTOFF=""' "all-mode leaves cutoff empty"
+assert_not_contains "$conf_h" "PREPWIZARD_EPIK_PH" "absent optional vars not rendered"
+assert_not_contains "$conf_h" "PREPWIZARD_FORCE_STATES" "absent force states not rendered"
 
 finish

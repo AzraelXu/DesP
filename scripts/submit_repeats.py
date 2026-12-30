@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Select round-0 compounds by MM-GBSA and submit independent repeat MD runs.
+"""Select round-0 compounds and submit independent repeat MD runs.
 
 Usage:
+    desmond-repeat --dry-run                 # all round-0 compounds
+    desmond-repeat                           # all round-0 compounds
     desmond-repeat --gb-cutoff -100 --dry-run
     desmond-repeat --gb-cutoff -100
     desmond-repeat --gb-cutoff -100 --repeat-id r1 --max-parallel 2
 
-The command reads the round-0 per-project ``results/mmgbsa_summary.json``
-(falling back to the raw Prime CSV), keeps compounds with mean
-``r_psp_MMGBSA_dG_Bind <= cutoff`` kcal/mol, writes a repeat system config,
-copies the round-0 minimized CMS as the MD start point, and calls the existing
-``submit_system.sh <conf> --from md`` chain. Round-0 data is never written.
+Without ``--gb-cutoff`` every round-0 compound in the work root that has the
+required start files is repeated; no MM-GBSA result is required. With
+``--gb-cutoff`` the command reads the round-0 per-project
+``results/mmgbsa_summary.json`` (falling back to the raw Prime CSV), keeps
+compounds with mean ``r_psp_MMGBSA_dG_Bind <= cutoff`` kcal/mol, writes a
+repeat system config, copies the round-0 minimized CMS as the MD start point,
+and calls the existing ``submit_system.sh <conf> --from md`` chain. Round-0
+data is never written.
 
 Python 3.6 compatible, standard library only.
 """
@@ -134,7 +139,7 @@ def _min_cms_path(project_dir: str, system: str) -> str:
 
 
 def _repeat_meta(item: Dict, work_root: str, overrides: Dict[str, str],
-                 cutoff: float, status: str, created_at: str) -> Dict:
+                 cutoff: Optional[float], status: str, created_at: str) -> Dict:
     candidate = item["candidate"]
     return {
         "schema": 1,
@@ -168,7 +173,7 @@ def _repeat_meta(item: Dict, work_root: str, overrides: Dict[str, str],
 
 
 def prepare_target(item: Dict, work_root: str, overrides: Dict[str, str],
-                   cutoff: float, conf_content: str) -> None:
+                   cutoff: Optional[float], conf_content: str) -> None:
     """Create (or resume) the repeat project directory without overwriting."""
     system = item["system"]
     target = item["target_dir"]
@@ -369,23 +374,33 @@ def _submit_command(pipeline_root: str, conf_path: str) -> str:
         shlex.quote(conf_path))
 
 
-def print_plan(plan: Dict, work_root: str, cutoff: float, start_repeat: str,
+def print_plan(plan: Dict, work_root: str, cutoff: Optional[float], start_repeat: str,
                policy: Optional[str], pipeline_root: str, dry_run: bool) -> None:
     sch_ui.rule("=" * 78)
     sch_ui.header("{}: desmond-repeat".format("DRY RUN" if dry_run else "PLAN"))
     sch_ui.kv("work root", work_root, 12, indent=2)
-    sch_ui.kv("GB cutoff", "{:.2f} kcal/mol (mean dG <= cutoff)".format(cutoff), 12, indent=2)
+    if cutoff is None:
+        sch_ui.kv("selection", "all round-0 compounds (no GB cutoff)", 12, indent=2)
+    else:
+        sch_ui.kv("GB cutoff", "{:.2f} kcal/mol (mean dG <= cutoff)".format(cutoff),
+                  12, indent=2)
     sch_ui.kv("start id", start_repeat, 12, indent=2)
     sch_ui.kv("existing", policy or "next for repeats / error for foreign paths", 12, indent=2)
     sch_ui.rule("-" * 78)
 
     for item in plan["selected"]:
         candidate = item["candidate"]
+        if item["mean"] is None:
+            metrics = "no MM-GBSA result"
+        else:
+            metrics = "mean={:.2f} +/- {:.2f} kcal/mol  frames={}".format(
+                item["mean"],
+                item["sem"] if item["sem"] is not None else float("nan"),
+                item["n"])
         sch_ui.emit("DRY-RUN" if dry_run else "INFO",
-                    "[{}] {}  mean={:.2f} +/- {:.2f} kcal/mol  frames={}  -> {}".format(
+                    "[{}] {}  {}  -> {}".format(
                         "DRY-RUN" if dry_run else "SELECT", candidate["system_name"],
-                        item["mean"], item["sem"] if item["sem"] is not None else float("nan"),
-                        item["n"], item["repeat_id"]))
+                        metrics, item["repeat_id"]))
         sch_ui.kv("start CMS", "{} (round-0, read-only)".format(candidate["min_cms"]),
                   10, indent=4)
         sch_ui.kv("structure", "{} (round-0, read-only)".format(candidate["structure"]),
@@ -411,7 +426,7 @@ def print_plan(plan: Dict, work_root: str, cutoff: float, start_repeat: str,
     sch_ui.rule("=" * 78)
 
 
-def _write_selection_manifest(path: str, plan: Dict, cutoff: float,
+def _write_selection_manifest(path: str, plan: Dict, cutoff: Optional[float],
                               pipeline_root: str) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="") as handle:
@@ -423,11 +438,14 @@ def _write_selection_manifest(path: str, plan: Dict, cutoff: float,
         ])
         for item in plan["selected"]:
             candidate = item["candidate"]
+            gb = candidate.get("gb") or {}
             writer.writerow([
                 "selected", candidate["system_name"], item["repeat_id"], item["system"],
-                item["target_dir"], item["conf"], "{:.6f}".format(item["mean"]),
+                item["target_dir"], item["conf"],
+                "" if item["mean"] is None else "{:.6f}".format(item["mean"]),
                 "" if item["sem"] is None else "{:.6f}".format(item["sem"]),
-                item["n"], candidate["gb"].get("source_path", ""),
+                "" if item["n"] is None else item["n"],
+                gb.get("source_path", ""),
                 candidate["project_dir"], candidate["min_cms"],
                 _submit_command(pipeline_root, item["conf"]), item["reason"],
             ])
@@ -473,8 +491,10 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
         description="Select round-0 compounds by MM-GBSA and submit repeat MD runs.",
         allow_abbrev=False,
     )
-    parser.add_argument("--gb-cutoff", required=True, type=float,
-                        help="Keep compounds with mean dG_bind <= CUTOFF kcal/mol.")
+    parser.add_argument("--gb-cutoff", type=float, default=None,
+                        help="Keep compounds with mean dG_bind <= CUTOFF kcal/mol. "
+                             "Omit to repeat every round-0 compound in the work root "
+                             "that has its start files (no MM-GBSA required).")
     parser.add_argument("--repeat-id", default="r1",
                         help="Starting repeat id (default: r1; must look like rN).")
     parser.add_argument("--dry-run", action="store_true",
@@ -489,7 +509,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     parser.add_argument("--override", action="append", default=[], metavar="KEY=VALUE",
                         help="Override a scientific parameter (pilot/testing only).")
     args = parser.parse_args(argv)
-    if not math.isfinite(args.gb_cutoff):
+    if args.gb_cutoff is not None and not math.isfinite(args.gb_cutoff):
         parser.error("--gb-cutoff must be a finite number")
     if not selection.REPEAT_ID_RE.match(args.repeat_id):
         parser.error("--repeat-id must look like r1, r2, ...")
@@ -659,7 +679,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 sch_ui.next_steps("ok", steps)
         elif not plan["selected"]:
-            sch_ui.next_steps("ok", ["Adjust --gb-cutoff and run --dry-run again"])
+            if args.gb_cutoff is None:
+                sch_ui.next_steps("ok", ["Check the skipped reasons and run --dry-run again"])
+            else:
+                sch_ui.next_steps("ok", ["Adjust --gb-cutoff and run --dry-run again"])
         return 0 if failed == 0 else 1
     finally:
         try:

@@ -27,7 +27,10 @@ PBS 作业，用 `afterok` 依赖串联：
 - 接触图单独成作业，只依赖 analysis，不阻塞 MM-GBSA；失败只记录警告，
   收集时不会交付过期或不成对的图；
 - 旧项目可用 `desmond-submit <项目>/system.conf.snapshot --from contacts`
-  只补接触图。PSE 使用持久化的项目名称登记，同名项目不会互相覆盖；
+  只补接触图。若分析日志出现 `Skipping ligand ... more than 350 atoms`
+  且 EAF 缺接触结果（`ProtLigInter` 只有 `Result = ?`），需用
+  `--from analysis --force analysis` 重跑分析（见 TUTORIAL §7.5）。
+  PSE 使用持久化的项目名称登记，同名项目不会互相覆盖；
 - `desmond-continue <项目>` 可从一个已完成 MD 的轨迹末帧建立独立的 300 ns
   新项目。它重新生成速度，不是检查点重启；原项目保持不变；
 - GPU 作业内部用 `multisim -HOST localhost -WAIT`，不依赖、也不修改站点的
@@ -96,6 +99,49 @@ sudo rsync -a --delete \
 /opt/desmond_md_pipeline-20261116/
 /opt/desmond_md_pipeline -> /opt/desmond_md_pipeline-20261116
 ```
+
+### 2.1.1 双机部署（本机 `/opt` + cluster1）
+
+除了本集群 `/opt/desmond_md_pipeline`，每次部署还必须同步到
+cluster1（`192.168.10.10`，通过 `ssh cluster1` 以 root 免密登录）：
+
+- `root@cluster1:/home/user12/src/desmond_md_pipeline`（`user12:user12`，
+  保留远端 `.git` / `.claude`）；
+- `root@cluster1:/opt/desmond_md_pipeline`（`root:root`，保留远端 `.claude`）。
+
+```bash
+# 标准部署（先本机 /opt，再自动 deploy_cluster1.sh）
+sudo /home/user1/src/desmond_md_pipeline/deploy.sh /opt/desmond_md_pipeline
+
+# 只同步 cluster1（可分别跳过 src 或 /opt）
+./deploy_cluster1.sh
+./deploy_cluster1.sh --no-src      # 只更新 cluster1 /opt
+./deploy_cluster1.sh --no-opt      # 只更新 cluster1 src
+
+# 只更新本机 /opt，不碰 cluster1
+./deploy.sh --local-only
+```
+
+cluster1 上常有在途 PBS 作业（工作区如 `/home/user12/Documents/psma_pdc`），
+因此 `deploy_cluster1.sh` 必须遵守：
+
+- 只替换上面两个代码目录，不读写任何 `SCH_WORK_ROOT`/项目目录，不执行
+  `qdel`/`kill` 或重启队列；开头只读取 `qstat` 并打印在途作业数；
+- 先 rsync 到同父目录的隐藏 staging（`.desmond_md_pipeline.new.<TS>`），
+  校验 `config.sh`/`scripts/submit_system.sh` 存在后，再用 `mv` 切换目录；
+- 运行中作业已打开的文件句柄仍指向旧 inode（旧版本目录完整保留为
+  `<target>-<TS>` 备份），新作业使用新版本；staging 失败时自动清理，原目录
+  不动；
+- 远端 `PIPELINE_ROOT=/opt/desmond_md_pipeline` 保持不变。
+
+回滚 cluster1 示例：
+
+```bash
+ssh cluster1 "mv /opt/desmond_md_pipeline /opt/desmond_md_pipeline-failed && mv /opt/desmond_md_pipeline-<TS> /opt/desmond_md_pipeline"
+```
+
+`deploy.sh` 对非默认 destination 不会自动同步 cluster1（避免测试部署误推到
+cluster1 生产目录）；需要时显式运行 `deploy_cluster1.sh`。
 
 ### 2.2 所有权与权限
 
@@ -203,6 +249,13 @@ root（`unset SCH_WORK_ROOT` 恢复自动选择）。
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `PREPWIZARD_PH` | 7.0 | PROPKA pH |
+| `PREPWIZARD_EPIK_PH` | 空（跟随 `PREPWIZARD_PH`） | Epik 目标 pH（0–14）或 `follow`；显式数字覆盖联动 |
+| `PREPWIZARD_FORCE_STATES` | 空 | 强制 His 等状态，格式 `<chain>:<resnum>[ins]=<state>`，逗号分隔，如 `A:377=HIE,A:553=Flip HID`；state 白名单：`HID/HIE/HIP`、`Flip HID/HIE/HIP`、`Flip`、`No Flip`、`Charged`、`Neutral 1/2` |
+| `PREPWIZARD_PROPKA_FAIL_ACTION` | warn | 日志出现 `ProPKA failed` 时 `warn` 或 `error`（`error` 不写 `prepwizard.done`） |
+| `PREPWIZARD_METAL_QA_ACTION` | warn | PrepWizard 后 Zn–His/H–Zn 校验：`warn`、`error` 或 `off` |
+| `PREPWIZARD_METAL_ELEMENTS` | ZN | 校验的金属元素，逗号分隔，大小写不敏感 |
+| `PREPWIZARD_METAL_N_CUTOFF` | 3.0 | 金属–His 环氮距离阈值（Å） |
+| `PREPWIZARD_METAL_H_CUTOFF` | 2.0 | 极性 H–金属碰撞阈值（Å） |
 | `PREPWIZARD_DISULFIDES` | yes | 由自由 Cys 生成二硫键 |
 | `PREPWIZARD_FILLSIDECHAINS` | yes | Prime 补侧链 |
 | `PREPWIZARD_FILLLOOPS` | yes | Prime 补 loop |
@@ -528,18 +581,35 @@ schrodinger: /path/to/schrodinger
 
 ```bash
 $SCHRODINGER/utilities/prepwizard <input> prepwizard-out.maegz \
-  -propka_pH 7.0 -disulfides -f S-OPLS \
+  -propka_pH 7.0 -epik_pH 7.0000 \
+  -disulfides -f S-OPLS \
   -minimize_adj_h -label_pkas \
   -fillsidechains -fillloops \
   -noimpref \
-  -HOST localhost -WAIT
+  -force A:377 HIE \
+  -HOST localhost -WAIT -j prepwizard
 ```
 
+   `PREPWIZARD_EPIK_PH` 为空或 `follow` 时与 `PREPWIZARD_PH` 联动；显式数字
+   覆盖。旧 frozen conf 若 `PREPWIZARD_PH != 7.0` 且未设 `PREPWIZARD_EPIK_PH`，
+   升级后 Epik 会跟随该 pH 并导致签名变化，续跑需 `--force` 确认。
+   `PREPWIZARD_FORCE_STATES` 每个条目转为独立的 `-force <res> <state>` 参数。
+   日志固定为 `prepwizard/prepwizard.log`；出现 `ProPKA failed` 时按
+   `PREPWIZARD_PROPKA_FAIL_ACTION` 告警或中止。
+
 2. `PREPARED_STRUCTURE`（MAE/maegz）：复制为
-   `prepwizard/prepwizard-out.maegz`，跳过 PrepWizard；仍会校验 CMS/ASL。
+   `prepwizard/prepwizard-out.maegz`，跳过 PrepWizard；仍会校验 CMS/ASL 和
+   金属/His QA。
 
 参数由 `PREPWIZARD_*` 控制。输出立即用 `tools/validate_cms.py` 解析所有 CT，
-并用 `inspect_structure.py` 检查 ligand/align ASL 非空。`inspect_structure.py
+并用 `inspect_structure.py` 检查 ligand/align ASL 非空。随后
+`tools/validate_metal_his.py` 检查 `PREPWIZARD_METAL_ELEMENTS`（默认 `ZN`）：
+His 环氮通过键图判断是否带 H，若配位 N 带 H（如 Zn–HIP）或极性 H（N/O/S–H）
+距金属 ≤ `PREPWIZARD_METAL_H_CUTOFF`（默认 2.0 Å）即报告违规；C–H（如 Pro）
+不计入 H–Zn 碰撞。工具输出 `METAL_QA_STATUS=PASS|VIOLATION|ERROR`，退出码
+`0/10/2`；shell 仅将 `10 + VIOLATION` 按 `warn/error/off` 处理，其他退出码
+（包括 `$SCHRODINGER/run` 异常）一律作为执行错误中止。已完成
+`prepwizard.done` 的项目重跑校验失败时保留原 done。`inspect_structure.py
 --json-out` 的 `asl.<label>` 现在还包含 `chains`（选中原子所在的链集合），
 批量生成器据此检查同一批复合物的配体链是否一致。
 
@@ -630,8 +700,8 @@ event_analysis.py analyze aligned_<P>-out.cms \
   -prot "$RECEPTOR_ASL" -lig "$LIGAND_ASL" -out "<P>"
 
 # 3) 从 EAF 计算 RMSD（直接跑，不进 job control）
-analyze_simulation.py aligned_<P>-out.cms aligned_<P>_trj \
-  <P>-out.eaf <P>-in.eaf -NOJOBID
+$SCHRODINGER/run python3 tools/run_analysis_simulation.py \
+  aligned_<P>-out.cms aligned_<P>_trj <P>-out.eaf <P>-in.eaf -NOJOBID
 
 # 4) 配体 RMSD（Desmond LigandRMSD，含对称性处理）
 $SCHRODINGER/run python3 tools/compute_ligand_rmsd.py \
@@ -650,7 +720,11 @@ $SCHRODINGER/run python3 tools/generate_rmsd_plots.py \
 - `--traj-interval` 一律传 ps；
 - 只对 `<P>-out.eaf` 出图；
 - 对齐只用受体主链，不用 protein+ligand 一起对齐；
-- 所有 Python 都用 `$SCHRODINGER/run python3`，不依赖 conda。
+- 所有 Python 都用 `$SCHRODINGER/run python3`，不依赖 conda；
+- 分析经 `tools/run_analysis_simulation.py` 调用 Schrödinger 的
+  `analyze_simulation.py`：≤350 原子配体完全走原实现；>350 原子时 2021-2 的
+  `ProtLigInter` 会跳过配体（EAF 只有 `Result = ?`），wrapper 仅在该上限报错
+  时按配体原子数重试片段化（安全上限 1000 原子）。不要改回直接调用。
 
 Schrödinger 自带环境的 pandas/xlsxwriter 版本提示可忽略，XLSX 仍能写出。
 输出在 `analysis/align/`、`analysis/rmsd/`，并复制到 `results/`。
@@ -680,20 +754,25 @@ $SCHRODINGER/run thermal_mmgbsa.py <md-out.cms> \
 输出：`analysis/mmgbsa/mmgbsa_<P>-prime-out.csv`、`summary.md`、
 `results/mmgbsa_summary.md`。
 
-### 8.7 `desmond-repeat`：按 MM-GBSA 阈值做二次 MD（r1/r2…）
+### 8.7 `desmond-repeat`：做二次 MD（r1/r2…）
 
-从已完成的首轮项目中按 **mean `r_psp_MMGBSA_dG_Bind`（kcal/mol，≤ 阈值）**
-筛选化合物，用首轮 min 输出 CMS 作为起点、新随机种子，提交独立的重复 MD：
+默认不传 `--gb-cutoff` 时，选择 work root 下**所有具备启动文件的首轮复合物**
+（`project.resolved.conf`、输入结构、min 输出 CMS；不要求首轮 MD/analysis/
+MM-GBSA 已完成）。传入 `--gb-cutoff` 时按 **mean `r_psp_MMGBSA_dG_Bind`
+（kcal/mol，≤ 阈值）** 筛选已完成 MM-GBSA 的化合物。两种模式都用首轮 min 输出
+CMS 作为起点、新随机种子，提交独立的重复 MD：
 
 ```bash
-# 只打印入选清单，不写任何文件
-desmond-repeat --gb-cutoff -100 --dry-run
+# 重复所有复合物（无需 MM-GBSA）；--dry-run 只打印计划
+desmond-repeat --dry-run
+desmond-repeat
 
-# 正式提交（默认 r1；repeat-owned 目标已存在时自动用 r2）
+# 按 MM-GBSA 阈值筛选
+desmond-repeat --gb-cutoff -100 --dry-run
 desmond-repeat --gb-cutoff -100
 
 # 限制在飞链数；严格跳过已存在目标
-desmond-repeat --gb-cutoff -100 --max-parallel 2
+desmond-repeat --max-parallel 2
 desmond-repeat --gb-cutoff -100 --on-existing skip
 ```
 
@@ -702,7 +781,8 @@ desmond-repeat --gb-cutoff -100 --on-existing skip
 - **起点**：复制 `projects/<P>/desmond_min_job_<P>/desmond_min_job_<P>-out.cms`
   到 r1 项目，然后执行现有 `submit_system.sh <conf> --from md` 链
   （md → analysis → mmgbsa）。PrepWizard/min 不重跑；科学参数从 r0
-  `project.resolved.conf` 读取，只有 `MD_SEED` 和输出路径变化。
+  `project.resolved.conf` 读取，只有 `MD_SEED` 和输出路径变化。缺 min CMS
+  或输入结构的项目会跳过并说明原因。
 - **命名**：`SYSTEM_NAME=<P>_r1`、`PROJECT_DIR=projects/<P>_r1`；生成配置在
   `systems/repeats/<P>.<rN>.conf`（不在 `systems/*.conf` 顶层，`desmond-batch
   systems/` 不会误提交）。`RUN_ID=r1_<时间戳>_<pid>`，PBS 作业名
@@ -791,6 +871,10 @@ esac
 MD 时长/温度/轨迹间隔/cutoff、ASL、MM-GBSA 窗口等）。升级后若签名算法或
 默认值变化，续跑旧项目会被拒绝；按提示使用显式 `--from <stage>` 或
 `--force` 确认。已冻结的 `project.resolved.conf` 保留旧参数。
+新增 PrepWizard 可选变量仅在显式设置时写入 frozen conf；`PREPWIZARD_PH=7.0`
+且未设置新变量时签名不变。`PREPWIZARD_EPIK_PH` 显式设置或解析出的 Epik pH
+不是 7.0 时，以及设置 `PREPWIZARD_FORCE_STATES` 时，签名会追加对应规范化的
+`epik_pH=`/`force_states=` 行；QA action/阈值不进入科学签名。
 
 ### 10.3 文档维护
 
@@ -860,7 +944,10 @@ walltime；`--force md` 会归档旧结果并从头重跑。
 - [ ] `licutil -list` 有 `DESMOND_MAIN`、`DESMOND_GPGPU`、`PRIMEX_MAIN`
 - [ ] `qsub/qstat/qdel/pbsnodes` 在 PATH；队列名与 `config.sh` 一致
 - [ ] 部署/升级前确认队列为空（`qstat -u "$USER"` 无 Q/R/H），或接受在途
-      作业使用新版脚本
+      作业使用新版脚本；cluster1 部署只走 `deploy_cluster1.sh` 的 staging+mv
+      切换，不 `qdel`/`kill`、不碰在途项目工作区
+- [ ] 本机 `/opt`、cluster1 `/home/user12/src/desmond_md_pipeline` 与
+      `/opt/desmond_md_pipeline` 三处已同步
 - [ ] `qstat -Q -f` 确认 walltime 限制，调整 `PBS_WALLTIME_*`
 - [ ] `pbsnodes -a` 的 `gpus` 数与节点实际 `nvidia-smi -L` 一致
 - [ ] `check_env.sh` 无 FAIL
@@ -922,4 +1009,4 @@ qstat -f <jobid>
 
 ---
 
-*最后更新：2026-12-03*
+*最后更新：2026-12-30*

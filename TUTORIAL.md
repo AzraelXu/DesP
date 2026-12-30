@@ -350,6 +350,12 @@ LIGAND_ASL="chain B"
 | `MMGBSA_STEP_SIZE` | 2 | 帧步长 |
 | `MMGBSA_START_FRAME` / `END_FRAME` | 空 | 显式帧窗口；`END_FRAME` 为排他上界 |
 | `PREPWIZARD_PH` | 7.0 | PrepWizard/PROPKA pH |
+| `PREPWIZARD_EPIK_PH` | 空（跟随 `PREPWIZARD_PH`） | Epik 目标 pH（0–14）或 `follow` |
+| `PREPWIZARD_FORCE_STATES` | 空 | 强制 His 状态，如 `A:377=HIE,A:553=Flip HID` |
+| `PREPWIZARD_PROPKA_FAIL_ACTION` | warn | `ProPKA failed` 时 `warn` 或 `error` |
+| `PREPWIZARD_METAL_QA_ACTION` | warn | Zn–His/H–Zn 校验：`warn`/`error`/`off` |
+| `PREPWIZARD_METAL_ELEMENTS` | ZN | 校验金属元素，逗号分隔 |
+| `PREPWIZARD_METAL_N_CUTOFF` / `H_CUTOFF` | 3.0 / 2.0 Å | 配位 N / 极性 H 距离阈值 |
 | `PREPWIZARD_DISULFIDES` | yes | 由自由 Cys 生成二硫键 |
 | `PREPWIZARD_FILLSIDECHAINS` / `FILLLOOPS` | yes | 补侧链/loop |
 | `PREPWIZARD_MINIMIZE_ADJ_H` / `LABEL_PKAS` | yes | 最小化可调氢/标注 pKa |
@@ -724,6 +730,20 @@ desmond-submit <项目>/system.conf.snapshot --from contacts
 提交前会用 EAF 记录的配体/受体选择核对原子集不重叠、接触数据非空，并确认
 EAF 引用的对齐 CMS 和轨迹仍存在。没有这些输入时不会生成可能选错配体的图。
 
+如果配体超过 350 个原子，Schrödinger 2021-2 的 `ProtLigInter` 会跳过配体
+（分析日志出现 `Skipping ligand ... more than 350 atoms`），
+`analysis/rmsd/<P>-out.eaf` 中只有 `Result = ?`，此时 `--from contacts` 无法
+生成接触图，需要用修复后的流水线重跑分析：
+
+```bash
+desmond-submit <项目>/system.conf.snapshot --from analysis --force analysis
+```
+
+`--force analysis` 只强制重建 analysis（随后 contacts 自动重跑，已有 MM-GBSA
+会跳过）；不要加 `--no-mmgbsa`，它会把 `RUN_MMGBSA=no` 冻结进项目配置。
+`50_analysis.sh` 通过 `tools/run_analysis_simulation.py` 调用
+`analyze_simulation.py`，仅对 >350 原子的配体放宽片段化上限。
+
 PSE 的 `.pse` 和 `.pse.meta` 是一对：后者记录帧数、所属项目和输入哈希，
 用于跳过重建及防止不同项目覆盖。名称按项目稳定登记；同名项目会得到带
 后缀的会话，已确定的名称不会因其他项目增减或目录改名而变化。
@@ -794,12 +814,24 @@ PrepWizard 的两种输入模式：
 1. `INPUT_STRUCTURE`（原始 PDB/MAE/maegz）：运行
 
    ```bash
-   prepwizard -propka_pH ... -disulfides -minimize_adj_h -label_pkas \
-     -fillsidechains -fillloops -noimpref -HOST localhost -WAIT
+   prepwizard -propka_pH ... -epik_pH ... -disulfides -minimize_adj_h \
+     -label_pkas -fillsidechains -fillloops -noimpref \
+     -HOST localhost -WAIT -j prepwizard
    ```
 
+   `PREPWIZARD_EPIK_PH` 为空或 `follow` 时跟随 `PREPWIZARD_PH`；
+   `PREPWIZARD_FORCE_STATES` 使用 `A:377=HIE,A:553=Flip HID` 形式，
+   允许 state：`HID/HIE/HIP`、`Flip HID/HIE/HIP`、`Flip`、`No Flip`、
+   `Charged`、`Neutral 1/2`。日志位于 `prepwizard/prepwizard.log`；
+   `ProPKA failed` 与金属/His 校验默认告警，可设 action 为 `error` 中止
+   （`PREPWIZARD_METAL_QA_ACTION=off` 可跳过金属校验）。校验默认只检查 Zn：
+   His 环氮带 H 配位 Zn（如 Zn–HIP）或极性 H–Zn 碰撞会报告；C–H 不计入。
+   旧配置 `PREPWIZARD_PH != 7.0` 且未设 `PREPWIZARD_EPIK_PH` 时 Epik 现在
+   跟随该 pH，签名会变化，续跑需 `--force`。
+
 2. `PREPARED_STRUCTURE`（已制备 MAE/maegz）：复制为
-   `prepwizard/prepwizard-out.maegz`，跳过 PrepWizard，但仍会建系。
+   `prepwizard/prepwizard-out.maegz`，跳过 PrepWizard 和 PROPKA 日志检查，
+   但仍会建系并运行金属/His 校验。
 
 每个阶段结束都会用 `tools/validate_cms.py` 解析输出 CMS，并用
 `inspect_structure.py` 检查配体/对齐 ASL 非空；min/MD 还要求引擎日志出现
@@ -882,17 +914,24 @@ $SCH_WORK_ROOT/projects/<P>/            # P = SYSTEM_NAME
 
 ### 11.3 二次重复 MD（r1/r2…）
 
-首轮全部完成后，可以按 MM-GBSA 均值筛选化合物做独立重复。筛选字段是
+可以按 MM-GBSA 均值筛选化合物做独立重复，也可以不设阈值重复全部首轮复合物。
+不传 `--gb-cutoff` 时默认重复 work root 下所有具备启动文件
+（`project.resolved.conf`、输入结构、min 输出 CMS）的首轮复合物，不要求
+MM-GBSA 已完成。传 `--gb-cutoff` 时筛选字段是
 `r_psp_MMGBSA_dG_Bind`（kcal/mol，负值越负结合越强），参数语义为
 **mean ΔG ≤ `--gb-cutoff`**：
 
 ```bash
 cd /path/to/your_work_root
 
-# 只输出入选名单、GB、起点、目标目录和提交命令；不写任何文件
-desmond-repeat --gb-cutoff -100 --dry-run
+# 重复所有复合物（不需要 MM-GBSA）；只输出名单，不写任何文件
+desmond-repeat --dry-run
 
-# 正式提交：默认 r1，新随机种子，复用首轮 min 输出作为 MD 起点
+# 正式提交所有复合物：默认 r1，新随机种子，复用首轮 min 输出作为 MD 起点
+desmond-repeat
+
+# 按 MM-GBSA 阈值筛选
+desmond-repeat --gb-cutoff -100 --dry-run
 desmond-repeat --gb-cutoff -100
 
 # 目标已存在时的策略
@@ -943,7 +982,8 @@ cd /path/to/your_work_root     # 先进入工作区；以下用相对路径
 "$PIPELINE/scripts/submit_batch.sh" --dry-run systems/
 "$PIPELINE/scripts/submit_batch.sh" systems/
 
-# 二次重复（按 MM-GBSA 阈值）
+# 二次重复（默认全部复合物；可按 MM-GBSA 阈值筛选）
+"$PIPELINE/scripts/submit_repeats.sh" --dry-run
 "$PIPELINE/scripts/submit_repeats.sh" --gb-cutoff -100 --dry-run
 "$PIPELINE/scripts/submit_repeats.sh" --gb-cutoff -100
 
@@ -965,6 +1005,7 @@ desmond-check
 desmond-smoke
 desmond-submit systems/foo.conf --dry-run
 desmond-submit systems/foo.conf
+desmond-repeat --dry-run
 desmond-repeat --gb-cutoff -100 --dry-run
 desmond-repeat --gb-cutoff -100
 desmond-status foo
@@ -1125,4 +1166,4 @@ queued/running 的非 MD 阶段没有可靠进度源，只显示 elapsed 和 PBS
 
 ---
 
-*最后更新：2026-12-03*
+*最后更新：2026-12-30*

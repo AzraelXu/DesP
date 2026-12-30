@@ -9,6 +9,7 @@ if [[ -z "${PIPELINE_ROOT:-}" ]]; then
 fi
 
 source "${PIPELINE_ROOT}/scripts/lib/ui.sh"
+source "${PIPELINE_ROOT}/scripts/lib/prepwizard.sh"
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -256,6 +257,8 @@ load_system_conf() {
     RESTART_MD="${RESTART_MD:-no}"
     SIGNATURE="${SIGNATURE:-}"
 
+    pw_load_settings
+
     export PIPELINE_ROOT SCH_WORK_ROOT GPU_LOCK_DIR PROJECT_DIR \
            SYSTEM_CONF SYSTEM_CONF_DIR SYSTEM_NAME
 }
@@ -269,6 +272,12 @@ load_project_env() {
     local frozen="${PROJECT_DIR}/project.resolved.conf"
     [[ -f "$frozen" ]] || die "frozen configuration not found: ${frozen} (submit with submit_system.sh first)"
 
+    # Optional PrepWizard settings are absent from old frozen configs; clear
+    # inherited environment values so they cannot leak into an old project.
+    local _pw_var
+    for _pw_var in "${PREPWIZARD_OPTIONAL_VARS[@]}"; do
+        unset "$_pw_var" 2>/dev/null || true
+    done
     source "$frozen"
 
     # New frozen configs set SCH_WORK_ROOT. Old frozen configs set WORK_ROOT;
@@ -379,6 +388,13 @@ freeze_config() {
                 printf 'export %s=%q\n' "$v" "${!v}"
             fi
         done
+        # Optional PrepWizard controls: emit only when explicitly set so old
+        # round-0 frozen configs remain byte-for-byte compatible.
+        for v in "${PREPWIZARD_OPTIONAL_VARS[@]}"; do
+            if declare -p "$v" >/dev/null 2>&1 && [[ -n "${!v:-}" ]]; then
+                printf 'export %s=%q\n' "$v" "${!v}"
+            fi
+        done
     } > "$tmp"
 
     mv "$tmp" "$out"
@@ -388,6 +404,21 @@ freeze_config() {
 compute_signature() {
     local src="${PREPARED_STRUCTURE:-$INPUT_STRUCTURE}"
     [[ -n "$src" ]] || src="${MD_INPUT_CMS:-}"
+    local epik_ph="" epik_extra="" force_extra="" raw_epik="" force_canon=""
+    epik_ph="$(pw_resolve_epik_ph 2>/dev/null || true)"
+    if [[ -n "$epik_ph" ]]; then
+        raw_epik="${PREPWIZARD_EPIK_PH:-}"
+        raw_epik="$(pw_trim "$raw_epik")"
+        if [[ -n "$raw_epik" || "$epik_ph" != "7.0000" ]]; then
+            epik_extra="prepwizard_epik_pH ${epik_ph}"
+        fi
+    fi
+    if [[ -n "${PREPWIZARD_FORCE_STATES:-}" ]]; then
+        force_canon="$(pw_canonical_force_states_string "${PREPWIZARD_FORCE_STATES:-}" 2>/dev/null || true)"
+        if [[ -n "$force_canon" ]]; then
+            force_extra="prepwizard_force_states ${force_canon}"
+        fi
+    fi
     {
         sha256sum "$src" | awk '{print "input_sha256 " $1}'
         printf 'system %s\n' "$SYSTEM_NAME"
@@ -396,6 +427,8 @@ compute_signature() {
             "$PREPWIZARD_PH" "$PREPWIZARD_DISULFIDES" "$PREPWIZARD_FILLSIDECHAINS" \
             "$PREPWIZARD_FILLLOOPS" "$PREPWIZARD_NOIMPREF" \
             "$PREPWIZARD_MINIMIZE_ADJ_H" "$PREPWIZARD_LABEL_PKAS"
+        if [[ -n "$epik_extra" ]]; then printf '%s\n' "$epik_extra"; fi
+        if [[ -n "$force_extra" ]]; then printf '%s\n' "$force_extra"; fi
         printf 'setup %s %s %s %s\n' "$FORCEFIELD" "$SOLVENT" "$BUFFER_SIZE" "$SALT_CONC"
         printf 'md %s %s %s %s %s\n' \
             "$MD_TIME_NS" "$MD_TEMPERATURE" "$MD_TRAJ_INTERVAL_PS" "$MD_CUTOFF" "$FORCEFIELD"

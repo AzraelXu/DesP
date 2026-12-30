@@ -4,7 +4,7 @@
 Used by scripts/submit_repeats.py. This module never submits jobs and never
 writes files; the caller owns all filesystem changes.
 
-A repeat reuses a completed round-0 project:
+A repeat reuses a round-0 project (completed, or at least with its min CMS):
   * the scientific parameters are copied from the round-0 frozen config;
   * the MD start point is the round-0 minimized CMS (read-only source);
   * the repeat gets a new SYSTEM_NAME (<compound>_r1), a new PROJECT_DIR, and
@@ -51,6 +51,18 @@ REQUIRED_SCIENCE_VARS = (
     "MD_TIME_NS", "MD_TEMPERATURE", "MD_TRAJ_INTERVAL_PS", "MD_CUTOFF",
     "MMGBSA_LAST_NS", "MMGBSA_STEP_SIZE",
 )
+# Optional PrepWizard controls copied to repeats only when present in the
+# round-0 frozen config. QA policy settings do not affect the scientific
+# signature, but are copied so a repeat reuses the same validation policy.
+OPTIONAL_SCIENCE_VARS = (
+    "PREPWIZARD_EPIK_PH", "PREPWIZARD_FORCE_STATES",
+)
+OPTIONAL_QA_VARS = (
+    "PREPWIZARD_PROPKA_FAIL_ACTION", "PREPWIZARD_METAL_QA_ACTION",
+    "PREPWIZARD_METAL_ELEMENTS", "PREPWIZARD_METAL_N_CUTOFF",
+    "PREPWIZARD_METAL_H_CUTOFF",
+)
+OPTIONAL_PREPWIZARD_VARS = OPTIONAL_SCIENCE_VARS + OPTIONAL_QA_VARS
 NUMERIC_OVERRIDES = {
     "MD_TIME_NS", "MD_TEMPERATURE", "MD_TRAJ_INTERVAL_PS", "MD_CUTOFF",
     "BUFFER_SIZE", "SALT_CONC", "MMGBSA_LAST_NS", "MMGBSA_STEP_SIZE",
@@ -62,7 +74,7 @@ FROZEN_KEYS = (
     "SYSTEM_NAME", "PROJECT_DIR", "INPUT_STRUCTURE", "PREPARED_STRUCTURE",
     "RECEPTOR_ASL", "LIGAND_ASL", "ALIGN_ASL", "MD_SEED", "SIGNATURE",
     "REPEAT_ID", "REPEAT_OF", "REPEAT_START_FROM",
-) + SCIENCE_VARS
+) + SCIENCE_VARS + OPTIONAL_PREPWIZARD_VARS
 
 
 class SelectionError(Exception):
@@ -550,7 +562,7 @@ def allocate_repeat(work_root: str, candidate: Dict, start_number: int,
     }
 
 
-def build_plan(work_root: str, cutoff: float, start_number: int,
+def build_plan(work_root: str, cutoff: Optional[float], start_number: int,
                policy: Optional[str], overrides: Dict[str, str]) -> Dict:
     candidates = discover_projects(work_root)
     selected = []
@@ -568,23 +580,24 @@ def build_plan(work_root: str, cutoff: float, start_number: int,
             })
             continue
         stats, error = gb_stats(candidate["project_dir"], system_name)
-        if stats is None:
-            skipped.append({
-                "compound": system_name,
-                "reason": "MM-GBSA unavailable: {}".format(_short_reason(error)),
-                "source": candidate["config"],
-            })
-            continue
         candidate["gb"] = stats
-        if stats["mean"] > cutoff:
-            excluded.append({
-                "compound": system_name,
-                "mean": stats["mean"],
-                "sem": stats["sem"],
-                "n": stats["n"],
-                "source": stats["source_path"],
-            })
-            continue
+        if cutoff is not None:
+            if stats is None:
+                skipped.append({
+                    "compound": system_name,
+                    "reason": "MM-GBSA unavailable: {}".format(_short_reason(error)),
+                    "source": candidate["config"],
+                })
+                continue
+            if stats["mean"] > cutoff:
+                excluded.append({
+                    "compound": system_name,
+                    "mean": stats["mean"],
+                    "sem": stats["sem"],
+                    "n": stats["n"],
+                    "source": stats["source_path"],
+                })
+                continue
 
         if not os.path.isfile(candidate["min_cms"]) \
                 or os.path.getsize(candidate["min_cms"]) == 0:
@@ -621,15 +634,18 @@ def build_plan(work_root: str, cutoff: float, start_number: int,
             continue
         allocation.update({
             "candidate": candidate,
-            "mean": stats["mean"],
-            "sem": stats["sem"],
-            "n": stats["n"],
+            "mean": stats["mean"] if stats is not None else None,
+            "sem": stats["sem"] if stats is not None else None,
+            "n": stats["n"] if stats is not None else None,
             "start_sha256": start_sha,
             "seeds": existing_seeds(work_root, system_name),
         })
         selected.append(allocation)
 
-    selected.sort(key=lambda item: (item["mean"], item["candidate"]["system_name"]))
+    if cutoff is None:
+        selected.sort(key=lambda item: item["candidate"]["system_name"])
+    else:
+        selected.sort(key=lambda item: (item["mean"], item["candidate"]["system_name"]))
     return {
         "candidates": candidates,
         "selected": selected,
@@ -646,7 +662,7 @@ def render_repeat_conf(work_root: str, item: Dict, overrides: Dict[str, str],
     system_name = candidate["system_name"]
     repeat_id = item["repeat_id"]
     science = {}
-    for key in SCIENCE_VARS:
+    for key in SCIENCE_VARS + OPTIONAL_PREPWIZARD_VARS:
         science[key] = values.get(key, "")
     science.update(overrides)
     seeds = item.get("seeds") or []
@@ -669,8 +685,10 @@ def render_repeat_conf(work_root: str, item: Dict, overrides: Dict[str, str],
         "REPEAT_SOURCE_MIN_CMS_SHA256={}".format(bash_quote(item["start_sha256"])),
         "REPEAT_SOURCE_SEED={}".format(bash_quote(values.get("MD_SEED", ""))),
         "REPEAT_SOURCE_SIGNATURE={}".format(bash_quote(values.get("SIGNATURE", ""))),
-        "REPEAT_SELECTION_GB={}".format(bash_quote("{:.6f}".format(item["mean"]))),
-        "REPEAT_SELECTION_CUTOFF={}".format(bash_quote("{:.6f}".format(item["cutoff"]))),
+        "REPEAT_SELECTION_GB={}".format(bash_quote(
+            "" if item.get("mean") is None else "{:.6f}".format(item["mean"]))),
+        "REPEAT_SELECTION_CUTOFF={}".format(bash_quote(
+            "" if item.get("cutoff") is None else "{:.6f}".format(item["cutoff"]))),
         "REPEAT_EXCLUDE_SEEDS={}".format(bash_quote(",".join(seeds))),
         "MD_SEED={}".format(bash_quote("")),
         "MIN_SEED={}".format(bash_quote("")),
@@ -689,6 +707,10 @@ def render_repeat_conf(work_root: str, item: Dict, overrides: Dict[str, str],
     ]
     for key in SCIENCE_VARS:
         lines.append("{}={}".format(key, bash_quote(science.get(key, ""))))
+    for key in OPTIONAL_PREPWIZARD_VARS:
+        value = science.get(key, "")
+        if value and value.strip():
+            lines.append("{}={}".format(key, bash_quote(value)))
     lines.append("")
     content = "\n".join(lines)
     bash_syntax_check(content, item["system"])

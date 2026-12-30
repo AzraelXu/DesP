@@ -59,7 +59,8 @@ fi
 
 RUN_DIR="$(mktemp -d "${WORK_ROOT}/run.XXXXXXXX")"
 PLOT_DIR="${RUN_DIR}/plots"
-mkdir -p "$PLOT_DIR"
+REPORT_TMP="${RUN_DIR}/tmp"
+mkdir -p "$PLOT_DIR" "$REPORT_TMP"
 REPORT_LOG="${RUN_DIR}/report.log"
 
 log INFO "generating contact diagrams from ${EAF}"
@@ -67,6 +68,8 @@ rc=0
 (
     cd "$RUN_DIR"
     export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}"
+    export SCHRODINGER_TMPDIR="$REPORT_TMP"
+    export TMPDIR="$REPORT_TMP"
     "${SCHRODINGER}/run" event_analysis.py report \
         -plots -data_dir "$PLOT_DIR" "$EAF"
 ) >"$REPORT_LOG" 2>&1 || rc=$?

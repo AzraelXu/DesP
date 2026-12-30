@@ -144,6 +144,21 @@ PREPWIZARD_FILLLOOPS="${PREPWIZARD_FILLLOOPS:-yes}"
 PREPWIZARD_NOIMPREF="${PREPWIZARD_NOIMPREF:-yes}"
 PREPWIZARD_MINIMIZE_ADJ_H="${PREPWIZARD_MINIMIZE_ADJ_H:-yes}"
 PREPWIZARD_LABEL_PKAS="${PREPWIZARD_LABEL_PKAS:-yes}"
+# Leave empty to follow PREPWIZARD_PH (or set explicitly to "follow").
+# A numeric value (0-14) overrides the Epik target pH.
+PREPWIZARD_EPIK_PH="${PREPWIZARD_EPIK_PH:-}"
+# Comma-separated <chain>:<resnum>[ins]=<state> entries passed as -force.
+# Example: A:377=HIE,A:553=Flip HID
+PREPWIZARD_FORCE_STATES="${PREPWIZARD_FORCE_STATES:-}"
+# warn (default) or error when the PrepWizard log reports "ProPKA failed".
+PREPWIZARD_PROPKA_FAIL_ACTION="${PREPWIZARD_PROPKA_FAIL_ACTION:-}"
+# warn (default), error, or off for the post-PrepWizard Zn/His QA check.
+PREPWIZARD_METAL_QA_ACTION="${PREPWIZARD_METAL_QA_ACTION:-}"
+# Comma-separated metal element symbols checked by the QA tool (default ZN).
+PREPWIZARD_METAL_ELEMENTS="${PREPWIZARD_METAL_ELEMENTS:-}"
+# Defaults: 3.0 A for metal-His ring N coordination, 2.0 A for polar H clash.
+PREPWIZARD_METAL_N_CUTOFF="${PREPWIZARD_METAL_N_CUTOFF:-}"
+PREPWIZARD_METAL_H_CUTOFF="${PREPWIZARD_METAL_H_CUTOFF:-}"
 
 # ---------------- Desmond system build ----------------
 FORCEFIELD="${FORCEFIELD:-S-OPLS}"
