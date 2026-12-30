@@ -132,6 +132,10 @@ cluster1 上常有在途 PBS 作业（工作区如 `/home/user12/Documents/psma_
 - 运行中作业已打开的文件句柄仍指向旧 inode（旧版本目录完整保留为
   `<target>-<TS>` 备份），新作业使用新版本；staging 失败时自动清理，原目录
   不动；
+- **备份只保留最新一份**：`deploy.sh` 在本机更新前自动创建
+  `<destination>-<TS>` 备份，`deploy_cluster1.sh` 在 cluster1 两个目标切换后
+  各自创建新备份；部署成功后自动删除该目标更早的
+  `<target>-YYYYMMDD-HHMMSS` 备份，回滚始终使用当前最新备份；
 - 远端 `PIPELINE_ROOT=/opt/desmond_md_pipeline` 保持不变。
 
 回滚 cluster1 示例：
@@ -837,10 +841,20 @@ GPU 回退锁：
 ### 10.1 更新共享代码
 
 ```bash
+# 推荐：自动备份、同步并清理旧备份（默认会联动 cluster1）
+sudo /home/user1/src/desmond_md_pipeline/deploy.sh /opt/desmond_md_pipeline
+```
+
+手工更新时：
+
+```bash
 sudo rsync -a --delete \
   --exclude projects --exclude results --exclude .gpu_locks \
   <new-source>/ /opt/desmond_md_pipeline/
 ```
+
+部署备份规则：每次部署创建新的 `<target>-<timestamp>` 备份后，自动删除该目标
+更早的同格式备份，只保留最新一份用于回滚。
 
 推荐版本目录 + 软链接：
 

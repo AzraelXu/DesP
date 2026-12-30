@@ -7,7 +7,8 @@
 # Safe for in-flight projects: only the two code directories are replaced,
 # via staging + rename(2). Running PBS jobs keep the inodes they already
 # opened, work roots are never touched, and no job is stopped or modified.
-# The previous tree is kept as <target>-<timestamp> for rollback.
+# The previous tree is kept as <target>-<timestamp> for rollback; after a
+# successful swap, older backups for the same target are removed.
 #
 # Usage: ./deploy_cluster1.sh [--no-src] [--no-opt]
 set -euo pipefail
@@ -104,6 +105,24 @@ sync_target() {
     "
     STAGE_TO_CLEAN=""
     "${SSH[@]}" "${HOST}" "stat -c '  owner: %U:%G  %n' '${target}'"
+
+    # Keep only the new rollback copy: remove earlier timestamped backups for
+    # this target now that the new backup exists.
+    "${SSH[@]}" "${HOST}" bash -s -- "${dir}" "${base}" "${backup}" <<'REMOTE'
+set -e
+dir="$1"
+base="$2"
+keep="$3"
+[ -d "$keep" ] || exit 0
+for old in "$dir/$base"-[0-9]*; do
+    [ -d "$old" ] || continue
+    if [ "$old" = "$keep" ]; then
+        continue
+    fi
+    rm -rf -- "$old"
+    printf '  removed previous backup: %s\n' "$old"
+done
+REMOTE
     echo "  OK: ${target} updated; rollback copy: ${backup}"
 }
 
